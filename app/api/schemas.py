@@ -1,10 +1,16 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+class ImageInput(BaseModel):
+    data_base64: str = Field(min_length=1)
+    mime_type: str = Field(min_length=1, max_length=64)
+    filename: str | None = Field(default=None, max_length=255)
 
 
 class QueryRequest(BaseModel):
-    question: str = Field(min_length=3, max_length=1000)
+    question: str = Field(default="", max_length=1000)
     top_k: int | None = Field(default=None, ge=1, le=10)
     knowledge_base_id: str | None = Field(default=None, min_length=1, max_length=64)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=64)
@@ -20,6 +26,16 @@ class QueryRequest(BaseModel):
         default=None,
         description="Perfil de LLM a utilizar: local u opencode",
     )
+    image: ImageInput | None = Field(
+        default=None,
+        description="Imagen adjunta opcional (solo disponible en perfil opencode)",
+    )
+
+    @model_validator(mode="after")
+    def validate_question_or_image(self) -> "QueryRequest":
+        if self.image is None and len(self.question.strip()) < 3:
+            raise ValueError("La pregunta debe tener al menos 3 caracteres.")
+        return self
 
 
 class Source(BaseModel):

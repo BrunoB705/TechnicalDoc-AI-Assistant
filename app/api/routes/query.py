@@ -8,6 +8,7 @@ from fastapi.responses import StreamingResponse
 
 from app.api.schemas import ErrorResponse, QueryRequest, QueryResponse
 from app.config import Settings, get_settings
+from app.conversations.images import ValidatedImage, validate_and_decode_image
 from app.dependencies import get_rag_service
 from app.exceptions import RateLimitExceededError
 from app.rag.llm import is_opencode_configured
@@ -56,6 +57,18 @@ def check_rate_limit(request: Request, service: RAGService = Depends(get_rag_ser
     bucket.append(now)
 
 
+def _decode_request_image(req: QueryRequest, service: RAGService) -> ValidatedImage | None:
+    if req.image is None:
+        return None
+    service.validate_vision_profile(req.llm_profile)
+    return validate_and_decode_image(
+        req.image.data_base64,
+        req.image.mime_type,
+        filename=req.image.filename,
+        max_mb=service.settings.max_chat_image_mb,
+    )
+
+
 @router.post(
     "/query",
     response_model=QueryResponse,
@@ -63,6 +76,7 @@ def check_rate_limit(request: Request, service: RAGService = Depends(get_rag_ser
     responses={
         404: {"model": ErrorResponse},
         409: {"model": ErrorResponse},
+        413: {"model": ErrorResponse},
         422: {"model": ErrorResponse},
         429: {"model": ErrorResponse},
         503: {"model": ErrorResponse},
@@ -70,6 +84,7 @@ def check_rate_limit(request: Request, service: RAGService = Depends(get_rag_ser
 )
 def query(req: QueryRequest, service: RAGService = Depends(get_rag_service)) -> QueryResponse:
     start = time.perf_counter()
+    validated_image = _decode_request_image(req, service)
     result = service.answer(
         req.question,
         req.top_k,
@@ -78,6 +93,7 @@ def query(req: QueryRequest, service: RAGService = Depends(get_rag_service)) -> 
         pedagogical_mode=req.pedagogical_mode,
         strict_mode=req.strict_mode,
         llm_profile=req.llm_profile,
+        image=validated_image,
     )
     msg = None if result.grounded else (result.message or MESSAGES.get(result.reason or ""))
     return QueryResponse(
@@ -102,6 +118,7 @@ def query(req: QueryRequest, service: RAGService = Depends(get_rag_service)) -> 
     responses={
         404: {"model": ErrorResponse},
         409: {"model": ErrorResponse},
+        413: {"model": ErrorResponse},
         422: {"model": ErrorResponse},
         429: {"model": ErrorResponse},
     },
@@ -112,6 +129,7 @@ async def query_stream(
     service: RAGService = Depends(get_rag_service),
 ) -> StreamingResponse:
     """Endpoint de streaming por Server-Sent Events (SSE). Emite tokens a medida que se generan."""
+    validated_image = _decode_request_image(req, service)
     # Validamos que la conversación pertenezca a la KB (422/404), la KB exista (404)
     # o que el índice esté disponible (409) antes de abrir SSE
     resolved_kb, _ = service._validate_and_resolve_conv_kb(
@@ -128,6 +146,7 @@ async def query_stream(
             pedagogical_mode=req.pedagogical_mode,
             strict_mode=req.strict_mode,
             llm_profile=req.llm_profile,
+            image=validated_image,
         ):
             if await request.is_disconnected():
                 break
@@ -143,4 +162,5 @@ def llm_profiles(settings: Settings = Depends(get_settings)) -> dict:
     return {
         "default": settings.default_llm_profile,
         "opencode_configured": is_opencode_configured(settings),
+        "vision_profiles": ["opencode"],
     }
