@@ -17,6 +17,9 @@ dependencies = [
   "sentence-transformers>=3.0",
   "pypdf>=5.0",
   "python-multipart>=0.0.9",
+  "mcp>=1.2",
+  "schemdraw>=0.19",
+  "matplotlib>=3.9",
 ]
 
 [dependency-groups]

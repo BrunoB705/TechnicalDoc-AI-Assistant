@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "logic-circuits": {
+      "command": "python",
+      "args": ["-m", "app.mcp_servers.logic_circuits"],
+      "enabled": true
+    }
+  }
+}

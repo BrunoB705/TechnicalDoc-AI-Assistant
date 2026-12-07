@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     enable_professor: bool = True
     default_pedagogical_mode: Literal["auto", "explain", "solve", "hint", "check"] = "auto"
     default_strict_mode: bool = False
+    mcp_config_path: Path = Path("mcp_servers.json")
+    enable_mcp: bool = True
 
 
 @lru_cache
