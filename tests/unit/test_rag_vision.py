@@ -269,3 +269,25 @@ async def test_image_stream_answer_visual_direct_and_read_only_mode(
     assert end_ev["data"]["reason"] == "visual_direct"
     assert "denominador" in end_ev["data"]["answer"]
     assert not (tmp_path / "chat_images").exists()
+
+
+def test_bind_session_headers_strips_non_ascii_from_title(vectorstore, settings):
+    class FakeOpenAILLM(FakeVisionLLM):
+        @property
+        def _llm_type(self) -> str:
+            return "openai-chat"
+
+        def bind(self, **kwargs: Any):
+            return kwargs
+
+    conv_svc = ConversationService(settings)
+    conv = conv_svc.create_conversation(
+        title="¿Cómo se resuelve la representación?", kb_id="general"
+    )
+    svc = RAGService(
+        vectorstore, FakeOpenAILLM(responses=[]), settings, conversation_service=conv_svc
+    )
+    bound = svc._bind_session_headers(svc.llm, conv.id)
+    title_hdr = bound["extra_headers"]["X-AgentScope-Title"]
+    title_hdr.encode("ascii")
+    assert "Como se resuelve la representacion?" in title_hdr

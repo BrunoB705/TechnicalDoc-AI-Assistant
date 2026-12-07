@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -247,7 +248,12 @@ class RAGService:
         if self.conversation_service is not None:
             try:
                 conv = self.conversation_service.get_conversation(conversation_id)
-                title = " ".join((conv.title or "").split())[:120]
+                raw_title = " ".join((conv.title or "").split())[:120]
+                title = (
+                    unicodedata.normalize("NFKD", raw_title)
+                    .encode("ascii", "ignore")
+                    .decode("ascii")
+                )
                 if title:
                     headers["X-AgentScope-Title"] = title
             except Exception:
