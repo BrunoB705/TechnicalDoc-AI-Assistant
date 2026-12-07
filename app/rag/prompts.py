@@ -304,3 +304,63 @@ def build_multimodal_rag_messages(
         ]
     )
     return messages
+
+
+def build_mcp_router_messages(
+    question: str,
+    tools: list[Any],
+    error_feedback: str | None = None,
+) -> list[BaseMessage]:
+    """Construye el prompt para seleccionar e invocar una herramienta MCP en formato JSON."""
+    catalog_lines = []
+    for t in tools:
+        schema_str = str(getattr(t, "input_schema", {}))
+        catalog_lines.append(f"- {t.name}: {t.description}\n  Esquema: {schema_str}")
+    catalog = "\n".join(catalog_lines)
+
+    system_text = (
+        "Sos un planificador de herramientas MCP.\n"
+        "Herramientas disponibles:\n"
+        f"{catalog}\n\n"
+        "Si la consulta del usuario pide diseñar, dibujar o simular un circuito lógico "
+        "(compuertas AND/OR/NOT/NAND/NOR/XOR/XNOR, multiplexores MUX2/MUX4, etc.), "
+        "respondé ÚNICAMENTE con un objeto JSON válido con la forma:\n"
+        '{"tool": "<nombre_herramienta>", "arguments": { ... }}\n'
+        'Si ninguna herramienta aplica, respondé: {"tool": null}\n'
+        "No incluyas explicaciones ni texto fuera del JSON."
+    )
+    human_text = f"CONSULTA: {question}"
+    if error_feedback:
+        human_text += (
+            f"\n\nEl intento anterior falló con este error: {error_feedback}\n"
+            "Corregí los argumentos y devolvé únicamente el JSON válido."
+        )
+    return [SystemMessage(content=system_text), HumanMessage(content=human_text)]
+
+
+def build_mcp_direct_messages(
+    question: str,
+    mcp_output: str,
+    history: list[tuple[str, str]] | None = None,
+    mode: str = "auto",
+) -> list[BaseMessage]:
+    """Construye los mensajes para explicar el resultado generado por una herramienta MCP."""
+    selected_mode_rule = _PEDAGOGICAL_MODE_INSTRUCTIONS.get(
+        mode.lower(), _PEDAGOGICAL_MODE_INSTRUCTIONS["auto"]
+    )
+    system_text = f"""Sos el Profesor, un tutor pedagógico de IA experto en arquitectura digital.
+Se ejecutó una herramienta MCP que generó el diagrama del circuito y su tabla de verdad.
+La imagen del diagrama ya se adjunta automáticamente en la interfaz del chat para el usuario.
+
+{selected_mode_rule}
+
+Reglas operativas:
+- Explicá claramente el funcionamiento del circuito usando la tabla de verdad y el resumen provisto.
+- No digas que no podés dibujar ni inventes citas [1], [2] a documentos inexistentes.
+- Respondé en el mismo idioma de la pregunta.
+- Para fórmulas LaTeX usá $$...$$ en bloque y $...$ inline."""
+
+    human_text = f"RESULTADO DEL SERVIDOR MCP:\n{mcp_output}\n\nPREGUNTA: {question}"
+    if history:
+        human_text = f"HISTORIAL DE CONVERSACIÓN:\n{format_history(history)}\n\n{human_text}"
+    return [SystemMessage(content=system_text), HumanMessage(content=human_text)]

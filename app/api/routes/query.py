@@ -109,6 +109,7 @@ def query(req: QueryRequest, service: RAGService = Depends(get_rag_service)) -> 
         pedagogical_mode=result.pedagogical_mode,
         strict_mode=result.strict_mode,
         verification_data=result.verification_data,
+        attachments=result.attachments,
     )
 
 

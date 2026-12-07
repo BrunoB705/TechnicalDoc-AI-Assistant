@@ -1,8 +1,10 @@
+import base64
 import json
 import logging
 import re
 import time
 import unicodedata
+import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -14,7 +16,7 @@ from langchain_core.documents import Document
 from langchain_core.language_models import BaseChatModel
 
 from app.config import Settings
-from app.conversations.images import ValidatedImage, save_chat_image
+from app.conversations.images import ValidatedImage, save_chat_image, validate_and_decode_image
 from app.conversations.service import ConversationService
 from app.exceptions import (
     EmptyIndexError,
@@ -32,6 +34,8 @@ from app.rag.prompts import (
     NO_EVIDENCE,
     PROMPT,
     STEP_BACK_PROMPT,
+    build_mcp_direct_messages,
+    build_mcp_router_messages,
     build_multimodal_rag_messages,
     build_professor_prompt,
     build_vision_extract_messages,
@@ -91,6 +95,7 @@ class QueryResult:
     pedagogical_mode: str = "auto"
     strict_mode: bool = False
     verification_data: dict[str, Any] | None = None
+    attachments: list[dict] = field(default_factory=list)
 
 
 def _to_hit(idx: int, doc: Document, score: float) -> SourceHit:
@@ -527,6 +532,7 @@ class RAGService:
         result: QueryResult,
         kb_id: str,
         attachments: list[dict] | None = None,
+        assistant_attachments: list[dict] | None = None,
     ) -> None:
         if conversation_id and self.conversation_service is not None:
             self.conversation_service.record_turn(
@@ -542,7 +548,173 @@ class RAGService:
                 pedagogical_mode=result.pedagogical_mode,
                 strict_mode=result.strict_mode,
                 attachments=attachments,
+                assistant_attachments=assistant_attachments,
             )
+
+    _MCP_TRIGGER_RE = re.compile(
+        r"(circuito|compuerta|puerta\s+l[oó]gica|multiplexor|\bmux\b|\bdemux\b|"
+        r"tabla\s+de\s+verdad|esquema\s+l[oó]gico|diagrama\s+l[oó]gico|"
+        r"\b(?:and|or|xor|nand|nor|xnor)\b)",
+        re.IGNORECASE,
+    )
+
+    def _should_try_mcp(
+        self,
+        question: str,
+        pedagogical_mode: str,
+        strict_mode: bool,
+        is_empty_kb: bool,
+    ) -> bool:
+        if self.mcp_manager is None:
+            return False
+        if pedagogical_mode == "hint":
+            return False
+        if strict_mode and is_empty_kb:
+            return False
+        tools = self.mcp_manager.list_tools()
+        if not tools:
+            return False
+        return bool(self._MCP_TRIGGER_RE.search(question or ""))
+
+    @staticmethod
+    def _parse_mcp_call(raw_text: str) -> tuple[str | None, dict[str, Any]] | None:
+        text = (raw_text or "").strip()
+        m_fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+        if m_fence:
+            text = m_fence.group(1)
+        else:
+            start = text.find("{")
+            end = text.rfind("}")
+            if start != -1 and end > start:
+                text = text[start : end + 1]
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        tool_name = data.get("tool")
+        if tool_name is None:
+            return None, {}
+        args = data.get("arguments")
+        return str(tool_name), args if isinstance(args, dict) else {}
+
+    def _save_mcp_images(
+        self,
+        conversation_id: str | None,
+        images: list[tuple[bytes, str]],
+        description: str,
+    ) -> list[dict]:
+        saved: list[dict] = []
+        short_desc = description[:500]
+        for raw_bytes, mime in images:
+            clean_mime = mime or "image/png"
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            if conversation_id and not self.settings.read_only_mode:
+                validated = validate_and_decode_image(
+                    b64, clean_mime, filename="circuito.png", max_mb=self.settings.max_chat_image_mb
+                )
+                image_id, _ = save_chat_image(
+                    self.settings.chat_images_dir, conversation_id, validated
+                )
+                saved.append(
+                    {
+                        "id": image_id,
+                        "mime_type": validated.mime_type,
+                        "filename": validated.filename,
+                        "url": f"/conversations/{conversation_id}/images/{image_id}",
+                        "description": short_desc,
+                    }
+                )
+            else:
+                saved.append(
+                    {
+                        "id": uuid.uuid4().hex,
+                        "mime_type": clean_mime,
+                        "filename": "circuito.png",
+                        "url": f"data:{clean_mime};base64,{b64}",
+                        "description": short_desc,
+                    }
+                )
+        return saved
+
+    def _run_mcp_step(
+        self,
+        question: str,
+        conversation_id: str | None,
+        llm: BaseChatModel,
+    ) -> tuple[str | None, list[dict], str | None]:
+        assert self.mcp_manager is not None
+        tools = self.mcp_manager.list_tools()
+        valid_names = {t.name for t in tools}
+
+        def _plan(err_msg: str | None = None) -> tuple[str | None, dict[str, Any]] | None:
+            msgs = build_mcp_router_messages(question, tools, error_feedback=err_msg)
+            raw = llm.invoke(msgs)
+            return self._parse_mcp_call(str(raw.content))
+
+        parsed = _plan()
+        if not parsed or not parsed[0] or parsed[0] not in valid_names:
+            return None, [], None
+
+        res = self.mcp_manager.call_tool_sync(parsed[0], parsed[1])
+        if res.is_error:
+            retry_parsed = _plan(err_msg=res.text)
+            if retry_parsed and retry_parsed[0] and retry_parsed[0] in valid_names:
+                res = self.mcp_manager.call_tool_sync(retry_parsed[0], retry_parsed[1])
+        if res.is_error:
+            return None, [], "No se pudo generar el diagrama del circuito vía MCP."
+
+        attachments = self._save_mcp_images(conversation_id, res.images, res.text)
+        return res.text, attachments, None
+
+    async def _arun_mcp_step(
+        self,
+        question: str,
+        conversation_id: str | None,
+        llm: BaseChatModel,
+    ) -> tuple[str | None, list[dict], str | None]:
+        assert self.mcp_manager is not None
+        tools = self.mcp_manager.list_tools()
+        valid_names = {t.name for t in tools}
+
+        async def _plan(err_msg: str | None = None) -> tuple[str | None, dict[str, Any]] | None:
+            msgs = build_mcp_router_messages(question, tools, error_feedback=err_msg)
+            raw = await llm.ainvoke(msgs)
+            return self._parse_mcp_call(str(raw.content))
+
+        parsed = await _plan()
+        if not parsed or not parsed[0] or parsed[0] not in valid_names:
+            return None, [], None
+
+        res = await self.mcp_manager.call_tool(parsed[0], parsed[1])
+        if res.is_error:
+            retry_parsed = await _plan(err_msg=res.text)
+            if retry_parsed and retry_parsed[0] and retry_parsed[0] in valid_names:
+                res = await self.mcp_manager.call_tool(retry_parsed[0], retry_parsed[1])
+        if res.is_error:
+            return None, [], "No se pudo generar el diagrama del circuito vía MCP."
+
+        attachments = self._save_mcp_images(conversation_id, res.images, res.text)
+        return res.text, attachments, None
+
+    def _generate_mcp_direct(
+        self,
+        question: str,
+        mcp_output: str,
+        history: list[tuple[str, str]] | None,
+        pedagogical_mode: str,
+        llm: BaseChatModel,
+    ) -> str:
+        msgs = build_mcp_direct_messages(
+            question=question, mcp_output=mcp_output, history=history, mode=pedagogical_mode
+        )
+        try:
+            msg = llm.invoke(msgs)
+        except _LLM_CONNECTION_ERRORS as exc:
+            logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
+            raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
+        return str(msg.content).strip()
 
     def _resolve_kb(self, knowledge_base_id: str | None) -> tuple[str, str, bool]:
         """Valida la KB y devuelve (kb_id, kb_name, is_empty_kb)."""
@@ -929,7 +1101,11 @@ class RAGService:
         )
         kb_id, kb_name, is_empty_kb = self._resolve_kb(resolved_kb)
 
-        if is_empty_kb and (image is None or resolved_strict):
+        can_mcp = image is None and self._should_try_mcp(
+            effective_question, resolved_mode, resolved_strict, is_empty_kb
+        )
+
+        if is_empty_kb and (image is None or resolved_strict) and not can_mcp:
             msg = f"La base '{kb_name}' no contiene documentos cargados."
             self._log(effective_question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
             result = QueryResult(
@@ -949,6 +1125,52 @@ class RAGService:
             return result
 
         active_llm = self._bind_session_headers(self._resolve_llm(llm_profile), conversation_id)
+
+        mcp_text: str | None = None
+        mcp_attachments: list[dict] = []
+        mcp_error_note: str | None = None
+        if can_mcp and is_empty_kb:
+            mcp_text, mcp_attachments, mcp_error_note = self._run_mcp_step(
+                effective_question, conversation_id, active_llm
+            )
+            if mcp_text or mcp_error_note:
+                t1 = time.perf_counter()
+                combined_out = mcp_text or mcp_error_note or ""
+                ans = self._generate_mcp_direct(
+                    effective_question, combined_out, history, resolved_mode, active_llm
+                )
+                result = QueryResult(
+                    ans,
+                    True,
+                    reason="mcp_tool",
+                    knowledge_base_id=kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                    attachments=mcp_attachments,
+                )
+                self._save_turn(
+                    conversation_id,
+                    display_question,
+                    result,
+                    kb_id,
+                    assistant_attachments=mcp_attachments,
+                )
+                return result
+            msg = f"La base '{kb_name}' no contiene documentos cargados."
+            self._log(effective_question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
+            result = QueryResult(
+                None,
+                False,
+                reason="empty_knowledge_base",
+                message=msg,
+                knowledge_base_id=kb_id,
+                conversation_id=conversation_id,
+                pedagogical_mode=resolved_mode,
+                strict_mode=resolved_strict,
+            )
+            self._save_turn(conversation_id, display_question, result, kb_id)
+            return result
 
         image_description = ""
         if image is not None:
@@ -1001,6 +1223,35 @@ class RAGService:
             search_query, top_k, kb_id=kb_id, step_back_query=step_back_query
         )
         if not hits:
+            if can_mcp and not resolved_strict:
+                mcp_text, mcp_attachments, mcp_error_note = self._run_mcp_step(
+                    effective_question, conversation_id, active_llm
+                )
+                if mcp_text or mcp_error_note:
+                    combined_out = mcp_text or mcp_error_note or ""
+                    ans = self._generate_mcp_direct(
+                        effective_question, combined_out, history, resolved_mode, active_llm
+                    )
+                    result = QueryResult(
+                        ans,
+                        True,
+                        retrieved=retrieved,
+                        reason="mcp_tool",
+                        knowledge_base_id=kb_id,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                        attachments=mcp_attachments,
+                    )
+                    self._save_turn(
+                        conversation_id,
+                        display_question,
+                        result,
+                        kb_id,
+                        assistant_attachments=mcp_attachments,
+                    )
+                    return result
+
             if image is not None and not resolved_strict:
                 verification_hint, tool_data = self._detect_and_run_tools(search_query)
                 t1 = time.perf_counter()
@@ -1060,6 +1311,15 @@ class RAGService:
             return result
 
         verification_hint, tool_data = self._detect_and_run_tools(search_query)
+        if can_mcp:
+            mcp_text, mcp_attachments, mcp_error_note = self._run_mcp_step(
+                effective_question, conversation_id, active_llm
+            )
+            extra_hint = mcp_text or mcp_error_note
+            if extra_hint:
+                verification_hint = (
+                    f"{verification_hint}\n---\n{extra_hint}" if verification_hint else extra_hint
+                )
         context = format_context(hits)
         image_data_uri = image.data_uri if image is not None else None
         t1 = time.perf_counter()
@@ -1091,8 +1351,14 @@ class RAGService:
             llm=active_llm,
             image_data_uri=image_data_uri,
         )
+        result.attachments = mcp_attachments
         self._save_turn(
-            conversation_id, display_question, result, kb_id, attachments=attachments
+            conversation_id,
+            display_question,
+            result,
+            kb_id,
+            attachments=attachments,
+            assistant_attachments=mcp_attachments,
         )
         return result
 
@@ -1108,6 +1374,7 @@ class RAGService:
         strict_mode: bool = False,
         verification_data: dict[str, Any] | None = None,
         grounded: bool | None = None,
+        attachments: list[dict] | None = None,
     ) -> dict:
         """Evento final del stream. Mismo contrato para éxito y para toda abstención."""
         sources = sources or []
@@ -1122,6 +1389,8 @@ class RAGService:
             "sources": [s.__dict__ for s in sources],
             "cited_ids": cited or [],
         }
+        if attachments:
+            data["attachments"] = attachments
         if pedagogical_mode and pedagogical_mode != "auto":
             data["pedagogical_mode"] = pedagogical_mode
             data["strict_mode"] = strict_mode
@@ -1135,6 +1404,84 @@ class RAGService:
             "event": "end",
             "data": data,
         }
+
+    async def _stream_mcp_direct(
+        self,
+        *,
+        effective_question: str,
+        display_question: str,
+        mcp_output: str,
+        mcp_attachments: list[dict],
+        history: list[tuple[str, str]],
+        retrieved: list[SourceHit],
+        kb_id: str,
+        conversation_id: str | None,
+        pedagogical_mode: str,
+        strict_mode: bool,
+        active_llm: BaseChatModel,
+    ) -> AsyncIterator[dict]:
+        msgs = build_mcp_direct_messages(
+            question=effective_question,
+            mcp_output=mcp_output,
+            history=history,
+            mode=pedagogical_mode,
+        )
+        full_text: list[str] = []
+        t1 = time.perf_counter()
+        try:
+            async for chunk in active_llm.astream(msgs):
+                content = chunk.content if hasattr(chunk, "content") else str(chunk)
+                if content:
+                    full_text.append(content)
+                    yield {"event": "token", "data": {"token": content}}
+        except _LLM_CONNECTION_ERRORS as exc:
+            logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
+            yield {
+                "event": "error",
+                "data": {"error": "llm_unavailable", "detail": _LLM_UNAVAILABLE_MSG},
+            }
+            return
+
+        accumulated = "".join(full_text).strip()
+        self._log(
+            effective_question,
+            0,
+            int((time.perf_counter() - t1) * 1000),
+            len(retrieved),
+            0,
+            "mcp_tool",
+            0,
+            kb_id=kb_id,
+        )
+        result = QueryResult(
+            accumulated,
+            True,
+            retrieved=retrieved,
+            reason="mcp_tool",
+            knowledge_base_id=kb_id,
+            conversation_id=conversation_id,
+            pedagogical_mode=pedagogical_mode,
+            strict_mode=strict_mode,
+            attachments=mcp_attachments,
+        )
+        self._save_turn(
+            conversation_id,
+            display_question,
+            result,
+            kb_id,
+            assistant_attachments=mcp_attachments,
+        )
+        yield self._end_event(
+            result.reason,
+            answer=result.answer,
+            sources=[],
+            cited=[],
+            conversation_id=conversation_id,
+            pedagogical_mode=pedagogical_mode,
+            strict_mode=strict_mode,
+            grounded=True,
+            attachments=mcp_attachments,
+        )
 
     async def _stream_visual_direct(
         self,
@@ -1252,7 +1599,11 @@ class RAGService:
             conversation_id, knowledge_base_id
         )
         kb_id, kb_name, is_empty_kb = self._resolve_kb(resolved_kb)
-        if is_empty_kb and (image is None or resolved_strict):
+        can_mcp = image is None and self._should_try_mcp(
+            effective_question, resolved_mode, resolved_strict, is_empty_kb
+        )
+
+        if is_empty_kb and (image is None or resolved_strict) and not can_mcp:
             msg = f"La base '{kb_name}' no contiene documentos cargados."
             self._log(effective_question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
             empty_res = QueryResult(
@@ -1278,10 +1629,53 @@ class RAGService:
             )
             return
 
+        mcp_attachments: list[dict] = []
         try:
             active_llm = self._bind_session_headers(
                 self._resolve_llm(llm_profile), conversation_id
             )
+            if can_mcp and is_empty_kb:
+                yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
+                mcp_text, mcp_attachments, mcp_error_note = await self._arun_mcp_step(
+                    effective_question, conversation_id, active_llm
+                )
+                if mcp_text or mcp_error_note:
+                    async for item in self._stream_mcp_direct(
+                        effective_question=effective_question,
+                        display_question=display_question,
+                        mcp_output=mcp_text or mcp_error_note or "",
+                        mcp_attachments=mcp_attachments,
+                        history=history,
+                        retrieved=[],
+                        kb_id=kb_id,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                        active_llm=active_llm,
+                    ):
+                        yield item
+                    return
+                msg = f"La base '{kb_name}' no contiene documentos cargados."
+                self._log(effective_question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
+                empty_res = QueryResult(
+                    None,
+                    False,
+                    reason="empty_knowledge_base",
+                    message=msg,
+                    knowledge_base_id=kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                )
+                self._save_turn(conversation_id, display_question, empty_res, kb_id)
+                yield self._end_event(
+                    "empty_knowledge_base",
+                    message=msg,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                )
+                return
             image_description = ""
             if image is not None:
                 yield {"event": "status", "data": {"message": "Analizando imagen..."}}
@@ -1335,6 +1729,28 @@ class RAGService:
             search_query, top_k, kb_id=kb_id, step_back_query=step_back_query
         )
         if not hits:
+            if can_mcp and not resolved_strict:
+                yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
+                mcp_text, mcp_attachments, mcp_error_note = await self._arun_mcp_step(
+                    effective_question, conversation_id, active_llm
+                )
+                if mcp_text or mcp_error_note:
+                    async for item in self._stream_mcp_direct(
+                        effective_question=effective_question,
+                        display_question=display_question,
+                        mcp_output=mcp_text or mcp_error_note or "",
+                        mcp_attachments=mcp_attachments,
+                        history=history,
+                        retrieved=retrieved,
+                        kb_id=kb_id,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                        active_llm=active_llm,
+                    ):
+                        yield item
+                    return
+
             if image is not None and not resolved_strict:
                 verification_hint, tool_data = self._detect_and_run_tools(search_query)
                 async for item in self._stream_visual_direct(
@@ -1403,6 +1819,16 @@ class RAGService:
         }
 
         verification_hint, tool_data = self._detect_and_run_tools(search_query)
+        if can_mcp:
+            yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
+            mcp_text, mcp_attachments, mcp_error_note = await self._arun_mcp_step(
+                effective_question, conversation_id, active_llm
+            )
+            extra_hint = mcp_text or mcp_error_note
+            if extra_hint:
+                verification_hint = (
+                    f"{verification_hint}\n---\n{extra_hint}" if verification_hint else extra_hint
+                )
         context = format_context(hits)
 
         if self.settings.enable_professor:
@@ -1493,7 +1919,12 @@ class RAGService:
             return
 
         self._save_turn(
-            conversation_id, display_question, result, kb_id, attachments=attachments
+            conversation_id,
+            display_question,
+            result,
+            kb_id,
+            attachments=attachments,
+            assistant_attachments=mcp_attachments,
         )
         cited_ids = [s.id for s in result.sources]
         yield self._end_event(
@@ -1507,6 +1938,7 @@ class RAGService:
             strict_mode=resolved_strict,
             verification_data=tool_data,
             grounded=result.grounded,
+            attachments=mcp_attachments,
         )
 
     @staticmethod
