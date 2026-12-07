@@ -1316,6 +1316,11 @@ class RAGService:
                 effective_question, conversation_id, active_llm
             )
             extra_hint = mcp_text or mcp_error_note
+            if mcp_attachments and extra_hint:
+                extra_hint += (
+                    "\n[El diagrama gráfico ya se adjunta en pantalla; "
+                    "NO dibujes diagramas ASCII en texto y respondé de forma breve.]"
+                )
             if extra_hint:
                 verification_hint = (
                     f"{verification_hint}\n---\n{extra_hint}" if verification_hint else extra_hint
@@ -1825,6 +1830,11 @@ class RAGService:
                 effective_question, conversation_id, active_llm
             )
             extra_hint = mcp_text or mcp_error_note
+            if mcp_attachments and extra_hint:
+                extra_hint += (
+                    "\n[El diagrama gráfico ya se adjunta en pantalla; "
+                    "NO dibujes diagramas ASCII en texto y respondé de forma breve.]"
+                )
             if extra_hint:
                 verification_hint = (
                     f"{verification_hint}\n---\n{extra_hint}" if verification_hint else extra_hint
