@@ -63,6 +63,55 @@ try {
 
     if ($pwaShortcut) {
         $chromeProc = Start-Process -FilePath $pwaShortcut.TargetPath -ArgumentList $pwaShortcut.Arguments -PassThru
+        if ($startedByUs) {
+            if (-not ('TechDocWindowMonitor' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class TechDocWindowMonitor
+{
+    private delegate bool EnumWindowsCallback(IntPtr handle, IntPtr state);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr state);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr handle);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr handle, StringBuilder text, int maxCount);
+
+    public static string[] GetVisibleWindowTitles()
+    {
+        var titles = new List<string>();
+        EnumWindows((handle, state) => {
+            if (!IsWindowVisible(handle)) return true;
+            var text = new StringBuilder(512);
+            if (GetWindowText(handle, text, text.Capacity) > 0 && text.Length > 0)
+                titles.Add(text.ToString());
+            return true;
+        }, IntPtr.Zero);
+        return titles.ToArray();
+    }
+}
+'@
+            }
+
+            $windowPattern = '^TechnicalDoc AI Assistant'
+            $launchDeadline = (Get-Date).AddSeconds(30)
+            while ((Get-Date) -lt $launchDeadline) {
+                if ([TechDocWindowMonitor]::GetVisibleWindowTitles() | Where-Object { $_ -match $windowPattern }) {
+                    break
+                }
+                Start-Sleep -Milliseconds 500
+            }
+            while ([TechDocWindowMonitor]::GetVisibleWindowTitles() | Where-Object { $_ -match $windowPattern }) {
+                Start-Sleep -Seconds 1
+            }
+        }
     } else {
         $chromePaths = @(
             'C:\Program Files\Google\Chrome\Application\chrome.exe',
@@ -78,10 +127,10 @@ try {
         $chromeProc = Start-Process -FilePath $chrome `
             -ArgumentList @("--app=$url", "--user-data-dir=$userDataDir") `
             -PassThru
-    }
 
-    if ($startedByUs -and $chromeProc) {
-        $chromeProc.WaitForExit()
+        if ($startedByUs -and $chromeProc) {
+            $chromeProc.WaitForExit()
+        }
     }
 }
 catch {
