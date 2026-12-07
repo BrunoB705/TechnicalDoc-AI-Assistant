@@ -552,9 +552,8 @@ class RAGService:
             )
 
     _MCP_TRIGGER_RE = re.compile(
-        r"(circuito|compuerta|puerta\s+l[oó]gica|multiplexor|\bmux\b|\bdemux\b|"
-        r"tabla\s+de\s+verdad|esquema\s+l[oó]gico|diagrama\s+l[oó]gico|"
-        r"\b(?:and|or|xor|nand|nor|xnor)\b)",
+        r"(circuito|compuerta|puerta\s+l[oó]gica|multiplexor|\bmux\b|\bdemux\b|\bmcp\b|"
+        r"tabla\s+de\s+verdad|esquema\s+l[oó]gico|diagrama|\b(?:and|or|xor|nand|nor|xnor)\b)",
         re.IGNORECASE,
     )
 
@@ -643,13 +642,16 @@ class RAGService:
         question: str,
         conversation_id: str | None,
         llm: BaseChatModel,
+        history: list[tuple[str, str]] | None = None,
     ) -> tuple[str | None, list[dict], str | None]:
         assert self.mcp_manager is not None
         tools = self.mcp_manager.list_tools()
         valid_names = {t.name for t in tools}
 
         def _plan(err_msg: str | None = None) -> tuple[str | None, dict[str, Any]] | None:
-            msgs = build_mcp_router_messages(question, tools, error_feedback=err_msg)
+            msgs = build_mcp_router_messages(
+                question, tools, error_feedback=err_msg, history=history
+            )
             raw = llm.invoke(msgs)
             return self._parse_mcp_call(str(raw.content))
 
@@ -673,13 +675,16 @@ class RAGService:
         question: str,
         conversation_id: str | None,
         llm: BaseChatModel,
+        history: list[tuple[str, str]] | None = None,
     ) -> tuple[str | None, list[dict], str | None]:
         assert self.mcp_manager is not None
         tools = self.mcp_manager.list_tools()
         valid_names = {t.name for t in tools}
 
         async def _plan(err_msg: str | None = None) -> tuple[str | None, dict[str, Any]] | None:
-            msgs = build_mcp_router_messages(question, tools, error_feedback=err_msg)
+            msgs = build_mcp_router_messages(
+                question, tools, error_feedback=err_msg, history=history
+            )
             raw = await llm.ainvoke(msgs)
             return self._parse_mcp_call(str(raw.content))
 
@@ -1131,7 +1136,7 @@ class RAGService:
         mcp_error_note: str | None = None
         if can_mcp and is_empty_kb:
             mcp_text, mcp_attachments, mcp_error_note = self._run_mcp_step(
-                effective_question, conversation_id, active_llm
+                effective_question, conversation_id, active_llm, history=history
             )
             if mcp_text or mcp_error_note:
                 t1 = time.perf_counter()
@@ -1313,13 +1318,14 @@ class RAGService:
         verification_hint, tool_data = self._detect_and_run_tools(search_query)
         if can_mcp:
             mcp_text, mcp_attachments, mcp_error_note = self._run_mcp_step(
-                effective_question, conversation_id, active_llm
+                effective_question, conversation_id, active_llm, history=history
             )
             extra_hint = mcp_text or mcp_error_note
             if mcp_attachments and extra_hint:
                 extra_hint += (
-                    "\n[El diagrama gráfico ya se adjunta en pantalla; "
-                    "NO dibujes diagramas ASCII en texto y respondé de forma breve.]"
+                    "\n[El diagrama gráfico ya se adjunta en pantalla vía la herramienta MCP "
+                    "(Model Context Protocol); NO interpretes 'MCP' como un componente de "
+                    "hardware, NO dibujes diagramas ASCII en texto y respondé de forma breve.]"
                 )
             if extra_hint:
                 verification_hint = (
@@ -1642,7 +1648,7 @@ class RAGService:
             if can_mcp and is_empty_kb:
                 yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
                 mcp_text, mcp_attachments, mcp_error_note = await self._arun_mcp_step(
-                    effective_question, conversation_id, active_llm
+                    effective_question, conversation_id, active_llm, history=history
                 )
                 if mcp_text or mcp_error_note:
                     async for item in self._stream_mcp_direct(
@@ -1737,7 +1743,7 @@ class RAGService:
             if can_mcp and not resolved_strict:
                 yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
                 mcp_text, mcp_attachments, mcp_error_note = await self._arun_mcp_step(
-                    effective_question, conversation_id, active_llm
+                    effective_question, conversation_id, active_llm, history=history
                 )
                 if mcp_text or mcp_error_note:
                     async for item in self._stream_mcp_direct(
@@ -1832,8 +1838,9 @@ class RAGService:
             extra_hint = mcp_text or mcp_error_note
             if mcp_attachments and extra_hint:
                 extra_hint += (
-                    "\n[El diagrama gráfico ya se adjunta en pantalla; "
-                    "NO dibujes diagramas ASCII en texto y respondé de forma breve.]"
+                    "\n[El diagrama gráfico ya se adjunta en pantalla vía la herramienta MCP "
+                    "(Model Context Protocol); NO interpretes 'MCP' como un componente de "
+                    "hardware, NO dibujes diagramas ASCII en texto y respondé de forma breve.]"
                 )
             if extra_hint:
                 verification_hint = (

@@ -313,6 +313,7 @@ def build_mcp_router_messages(
     question: str,
     tools: list[Any],
     error_feedback: str | None = None,
+    history: list[tuple[str, str]] | None = None,
 ) -> list[BaseMessage]:
     """Construye el prompt para seleccionar e invocar una herramienta MCP en formato JSON."""
     catalog_lines = []
@@ -327,12 +328,15 @@ def build_mcp_router_messages(
         f"{catalog}\n\n"
         "Si la consulta del usuario pide diseñar, dibujar o simular un circuito lógico "
         "(compuertas AND/OR/NOT/NAND/NOR/XOR/XNOR, multiplexores MUX2/MUX4, etc.), "
-        "respondé ÚNICAMENTE con un objeto JSON válido con la forma:\n"
+        "incluso haciendo referencia al historial previo ('dibujalo con el MCP', 'armá ese "
+        "diagrama'), respondé ÚNICAMENTE con un objeto JSON válido con la forma:\n"
         '{"tool": "<nombre_herramienta>", "arguments": { ... }}\n'
         'Si ninguna herramienta aplica, respondé: {"tool": null}\n'
         "No incluyas explicaciones ni texto fuera del JSON."
     )
     human_text = f"CONSULTA: {question}"
+    if history:
+        human_text = f"HISTORIAL RECIENTE:\n{format_history(history)}\n\n{human_text}"
     if error_feedback:
         human_text += (
             f"\n\nEl intento anterior falló con este error: {error_feedback}\n"
