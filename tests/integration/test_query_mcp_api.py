@@ -60,7 +60,9 @@ def mcp_api_client(tmp_path):
             MCPToolResult(text="**Circuito OR**", images=[(PNG_BYTES, "image/png")]),
         ]
     )
-    rag_svc = RAGService(vs, llm, s, kb_service=kb_svc, conversation_service=conv_svc, mcp_manager=mcp)
+    rag_svc = RAGService(
+        vs, llm, s, kb_service=kb_svc, conversation_service=conv_svc, mcp_manager=mcp
+    )
     app = create_app()
     app.dependency_overrides[get_rag_service] = lambda: rag_svc
     app.dependency_overrides[get_knowledge_base_service] = lambda: kb_svc

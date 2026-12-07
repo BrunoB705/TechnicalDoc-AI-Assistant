@@ -55,7 +55,8 @@ def _tokenize(expr: str) -> list[str]:
             continue
         m = _TOKEN_RE.match(expr, pos)
         if not m:
-            raise ValueError(f"Carácter inesperado en expresión booleana cerca de: {expr[pos:pos+12]!r}")
+            snippet = expr[pos : pos + 12]
+            raise ValueError(f"Carácter inesperado en expresión booleana cerca de: {snippet!r}")
         raw = m.group(1)
         upper = raw.upper()
         if raw in _OP_ALIASES:
@@ -350,7 +351,9 @@ def evaluate_and_draw_netlist(
                 queue.append(dep)
 
     if len(topo_order) != len(gate_map):
-        raise ValueError("Se detectó un ciclo en el netlist; solo se admiten circuitos combinacionales.")
+        raise ValueError(
+            "Se detectó un ciclo en el netlist; solo se admiten circuitos combinacionales."
+        )
 
     for out in outputs:
         if out not in input_set and out not in gate_map:

@@ -496,10 +496,15 @@ function renderHistoricalBotMessage(m) {
     metaInfo += ` · 🔒 Estricto`;
   }
   extra.appendChild(el("div", "meta", metaInfo));
+  if (m.attachments && m.attachments.length) {
+    renderMessageAttachments(extra, m.attachments);
+  }
   if (m.reason === "visual_direct") {
     extra.appendChild(
       el("div", "visual-direct-badge", "👁️ Análisis visual directo (sin coincidencias en la KB)")
     );
+  } else if (m.reason === "mcp_tool") {
+    extra.appendChild(el("div", "visual-direct-badge", "⚡ Circuito generado vía MCP"));
   }
   messagesEl.appendChild(bubble);
 }
@@ -593,23 +598,26 @@ function openImageLightbox(src, alt) {
   dlg.showModal();
 }
 
+function renderMessageAttachments(container, attachments) {
+  if (!attachments || !attachments.length) return;
+  const attBox = el("div", "msg-attachments");
+  for (const att of attachments) {
+    if (!att?.url) continue;
+    const thumb = document.createElement("img");
+    thumb.className = "msg-thumb";
+    thumb.src = att.url;
+    thumb.alt = att.filename || "Imagen adjunta";
+    thumb.loading = "lazy";
+    thumb.addEventListener("click", () => openImageLightbox(att.url, thumb.alt));
+    attBox.appendChild(thumb);
+  }
+  container.appendChild(attBox);
+}
+
 function addUserMessage(text, attachments = []) {
   $("empty-hint")?.remove();
   const bubble = el("div", "msg user");
-  if (attachments && attachments.length) {
-    const attBox = el("div", "msg-attachments");
-    for (const att of attachments) {
-      if (!att?.url) continue;
-      const thumb = document.createElement("img");
-      thumb.className = "msg-thumb";
-      thumb.src = att.url;
-      thumb.alt = att.filename || "Imagen adjunta";
-      thumb.loading = "lazy";
-      thumb.addEventListener("click", () => openImageLightbox(att.url, thumb.alt));
-      attBox.appendChild(thumb);
-    }
-    bubble.appendChild(attBox);
-  }
+  renderMessageAttachments(bubble, attachments);
   if (text) {
     bubble.appendChild(el("div", null, text));
   }
@@ -771,6 +779,9 @@ async function ask(question, topK, imageAttachment = null) {
           metaText += ` · 🔒 Estricto`;
         }
         extra.appendChild(el("div", "meta", metaText));
+        if (data.attachments && data.attachments.length) {
+          renderMessageAttachments(extra, data.attachments);
+        }
         if (data.reason === "visual_direct") {
           extra.appendChild(
             el(
@@ -779,6 +790,8 @@ async function ask(question, topK, imageAttachment = null) {
               "👁️ Análisis visual directo (sin coincidencias en la KB)"
             )
           );
+        } else if (data.reason === "mcp_tool") {
+          extra.appendChild(el("div", "visual-direct-badge", "⚡ Circuito generado vía MCP"));
         }
         if (data.verification_data && Object.keys(data.verification_data).length > 0) {
           extra.appendChild(el("div", "verification-badge", "✓ Cálculo verificado"));

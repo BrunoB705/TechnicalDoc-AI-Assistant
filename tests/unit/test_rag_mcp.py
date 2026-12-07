@@ -73,9 +73,16 @@ def test_mcp_circuit_with_empty_kb_returns_grounded_and_saves_attachment(
         ]
     )
     mcp = FakeMCPManager(
-        results=[MCPToolResult(text="**Circuito AND**\n\n| A | B | Y |\n| 1 | 1 | 1 |", images=[(PNG_BYTES, "image/png")])]
+        results=[
+            MCPToolResult(
+                text="**Circuito AND**\n\n| A | B | Y |\n| 1 | 1 | 1 |",
+                images=[(PNG_BYTES, "image/png")],
+            )
+        ]
     )
-    svc = RAGService(vectorstore, llm, s, kb_service=kb_svc, conversation_service=conv_svc, mcp_manager=mcp)
+    svc = RAGService(
+        vectorstore, llm, s, kb_service=kb_svc, conversation_service=conv_svc, mcp_manager=mcp
+    )
 
     res = svc.answer("Dibujame un circuito con compuerta AND", conversation_id=conv.id)
     assert res.grounded is True
