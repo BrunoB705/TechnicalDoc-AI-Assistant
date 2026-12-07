@@ -276,6 +276,13 @@ def _make_gate_element(gate: dict[str, Any]) -> elm.Element:
         return elm.Ic(pins=pins, w=2.4, h=max(2.6, 0.8 * n_data)).label(
             f"{gtype}\n({gid})", "top"
         )
+    if gtype == "FFD":
+        pins = [
+            elm.IcPin(name="D", side="left", pin="D"),
+            elm.IcPin(name=">", side="left", pin="CLK"),
+            elm.IcPin(name="Q", side="right", pin="Q"),
+        ]
+        return elm.Ic(pins=pins, w=2.0, h=2.2).label(f"FF-D\n({gid})", "top")
     raise ValueError(f"Tipo de compuerta no soportado: {gtype}")
 
 
@@ -303,12 +310,12 @@ def evaluate_and_draw_netlist(
         if gid in gate_map or gid in input_set:
             raise ValueError(f"Identificador duplicado en netlist: '{gid}'.")
         if gtype not in {
-            "AND", "OR", "NOT", "NAND", "NOR", "XOR", "XNOR", "BUF", "MUX2", "MUX4"
+            "AND", "OR", "NOT", "NAND", "NOR", "XOR", "XNOR", "BUF", "MUX2", "MUX4", "FFD"
         }:
             raise ValueError(f"Compuerta no soportada: '{gtype}'.")
         g_inputs = list(g.get("inputs", []))
         g_select = list(g.get("select", []))
-        if gtype in {"NOT", "BUF"} and len(g_inputs) != 1:
+        if gtype in {"NOT", "BUF", "FFD"} and len(g_inputs) != 1:
             raise ValueError(f"La compuerta '{gid}' ({gtype}) requiere exactamente 1 entrada.")
         if gtype in {"AND", "OR", "NAND", "NOR", "XOR", "XNOR"} and len(g_inputs) < 2:
             raise ValueError(f"La compuerta '{gid}' ({gtype}) requiere al menos 2 entradas.")
@@ -397,6 +404,8 @@ def evaluate_and_draw_netlist(
                 placed_gates[gid] = elem
                 if g["type"] in {"MUX2", "MUX4"}:
                     node_anchors[gid] = elem.Y
+                elif g["type"] == "FFD":
+                    node_anchors[gid] = elem.Q
                 else:
                     node_anchors[gid] = elem.out
 
@@ -411,6 +420,9 @@ def evaluate_and_draw_netlist(
                 for i, ref in enumerate(g["select"]):
                     pin = getattr(elem, f"S{i}")
                     d.add(elm.Wire("|-", k=0.4).at(node_anchors[ref]).to(pin))
+            elif g["type"] == "FFD":
+                ref = g["inputs"][0]
+                d.add(elm.Wire("|-", k=0.4).at(node_anchors[ref]).to(elem.D))
             elif g["type"] in {"NOT", "BUF"}:
                 ref = g["inputs"][0]
                 d.add(elm.Wire("|-", k=0.4).at(node_anchors[ref]).to(elem.in1))
@@ -424,7 +436,13 @@ def evaluate_and_draw_netlist(
             d.add(elm.Line().right(1.0).at(node_anchors[out]).label(out, "right"))
 
     png_bytes = d.get_imagedata("png")
-    table_md = _format_truth_table(inputs, outputs, _simulate)
+    has_seq = any(g["type"] == "FFD" for g in gate_map.values())
+    if has_seq:
+        table_md = (
+            "_Circuito secuencial con Flip-Flops tipo D ($Q_{n+1} = D_n$ por flanco de reloj)._"
+        )
+    else:
+        table_md = _format_truth_table(inputs, outputs, _simulate)
     heading = title.strip() or f"Circuito lógico ({', '.join(outputs)})"
     summary = f"**{heading}**\n\n{table_md}".strip()
     return summary, png_bytes
@@ -457,11 +475,12 @@ def build_circuit_from_netlist(
     outputs: list[str],
     title: str = "",
 ) -> list[TextContent | ImageContent]:
-    """Genera un circuito lógico con compuertas compartidas o multiplexores (MUX2, MUX4).
+    """Genera un circuito lógico con compuertas, multiplexores (MUX2, MUX4) o Flip-Flops (FFD).
 
-    - inputs: lista de nombres de señales de entrada (ej. ['I0', 'I1', 'S']).
+    - inputs: lista de nombres de señales de entrada (ej. ['I0', 'I1', 'S'] o ['b']).
     - gates: lista de dicts {id, type, inputs, select?}. Tipos: AND, OR, NOT, NAND, NOR, XOR,
-      XNOR, BUF, MUX2 (2 inputs + 1 select), MUX4 (4 inputs + 2 select [MSB, LSB]).
+      XNOR, BUF, FFD (Flip-Flop tipo D, 1 entrada D), MUX2 (2 inputs + 1 select),
+      MUX4 (4 inputs + 2 select [MSB, LSB]).
     - outputs: lista de IDs de compuertas o señales de salida.
     """
     summary, png = evaluate_and_draw_netlist(inputs, gates, outputs, title=title)

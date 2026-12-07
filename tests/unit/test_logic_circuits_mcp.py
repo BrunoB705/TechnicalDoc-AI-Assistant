@@ -67,3 +67,18 @@ def test_invalid_expression_and_cycle_raise_value_error():
             ],
             outputs=["g1"],
         )
+
+
+def test_netlist_ffd_shift_register_and_comparator():
+    summary, png = evaluate_and_draw_netlist(
+        inputs=["b"],
+        gates=[
+            {"id": "FF0", "type": "FFD", "inputs": ["b"]},
+            {"id": "FF1", "type": "FFD", "inputs": ["FF0"]},
+            {"id": "Y", "type": "XNOR", "inputs": ["FF0", "FF1"]},
+        ],
+        outputs=["Y"],
+        title="Comparador serial 2 bits",
+    )
+    assert png.startswith(PNG_MAGIC)
+    assert "Flip-Flops tipo D" in summary
