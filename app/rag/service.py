@@ -13,18 +13,28 @@ from langchain_core.documents import Document
 from langchain_core.language_models import BaseChatModel
 
 from app.config import Settings
+from app.conversations.images import ValidatedImage, save_chat_image
 from app.conversations.service import ConversationService
-from app.exceptions import EmptyIndexError, InvalidConversationError, LLMUnavailableError
+from app.exceptions import (
+    EmptyIndexError,
+    InvalidConversationError,
+    LLMUnavailableError,
+    VisionNotSupportedError,
+)
 from app.knowledge_bases.service import KnowledgeBaseService
 from app.rag.citations import extract_citations, strip_invalid_citations
 from app.rag.prompts import (
     CITATION_REMINDER,
     CONDENSE_PROMPT,
     CONVERSATIONAL_PROMPT,
+    DEFAULT_IMAGE_QUESTION,
     NO_EVIDENCE,
     PROMPT,
     STEP_BACK_PROMPT,
+    build_multimodal_rag_messages,
     build_professor_prompt,
+    build_vision_extract_messages,
+    build_visual_direct_messages,
     format_history,
 )
 from app.rag.tools.registry import ToolRegistry, get_default_registry
@@ -123,10 +133,126 @@ class RAGService:
         self.tool_registry = tool_registry or get_default_registry()
         self._llm_resolver = llm_resolver
 
+    def validate_vision_profile(self, llm_profile: str | None) -> None:
+        """Valida que el perfil de LLM resuelto soporte análisis de imágenes."""
+        profile = llm_profile or self.settings.default_llm_profile
+        if profile != "opencode":
+            raise VisionNotSupportedError(
+                "Adjuntar imágenes solo está disponible con el perfil OpenCode Go."
+            )
+
     def _resolve_llm(self, llm_profile: str | None) -> BaseChatModel:
         if llm_profile is None or self._llm_resolver is None:
             return self.llm
         return self._llm_resolver(llm_profile)
+
+    def _prepare_attachments(
+        self,
+        conversation_id: str | None,
+        image: ValidatedImage | None,
+        description: str,
+    ) -> list[dict] | None:
+        if image is None or not conversation_id or self.settings.read_only_mode:
+            return None
+        image_id, _ = save_chat_image(self.settings.chat_images_dir, conversation_id, image)
+        return [
+            {
+                "id": image_id,
+                "mime_type": image.mime_type,
+                "filename": image.filename,
+                "url": f"/conversations/{conversation_id}/images/{image_id}",
+                "description": description,
+            }
+        ]
+
+    def _extract_image_description(
+        self, image: ValidatedImage, question: str, llm: BaseChatModel | None = None
+    ) -> str:
+        active_llm = llm or self.llm
+        msgs = build_vision_extract_messages(image.data_uri, question)
+        try:
+            msg = active_llm.invoke(msgs)
+        except _LLM_CONNECTION_ERRORS as exc:
+            logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
+            raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
+        return str(msg.content).strip()
+
+    async def _aextract_image_description(
+        self, image: ValidatedImage, question: str, llm: BaseChatModel | None = None
+    ) -> str:
+        active_llm = llm or self.llm
+        msgs = build_vision_extract_messages(image.data_uri, question)
+        try:
+            msg = await active_llm.ainvoke(msgs)
+        except _LLM_CONNECTION_ERRORS as exc:
+            logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
+            raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
+        return str(msg.content).strip()
+
+    def _generate_visual_direct(
+        self,
+        question: str,
+        image_data_uri: str,
+        history: list[tuple[str, str]] | None = None,
+        pedagogical_mode: str = "auto",
+        verification_hint: str | None = None,
+        llm: BaseChatModel | None = None,
+    ) -> str:
+        active_llm = llm or self.llm
+        msgs = build_visual_direct_messages(
+            question=question,
+            image_data_uri=image_data_uri,
+            history=history,
+            mode=pedagogical_mode,
+            verification_hint=verification_hint,
+        )
+        try:
+            msg = active_llm.invoke(msgs)
+        except _LLM_CONNECTION_ERRORS as exc:
+            logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
+            raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
+        return str(msg.content).strip()
+
+    async def _agenerate_visual_direct(
+        self,
+        question: str,
+        image_data_uri: str,
+        history: list[tuple[str, str]] | None = None,
+        pedagogical_mode: str = "auto",
+        verification_hint: str | None = None,
+        llm: BaseChatModel | None = None,
+    ) -> str:
+        active_llm = llm or self.llm
+        msgs = build_visual_direct_messages(
+            question=question,
+            image_data_uri=image_data_uri,
+            history=history,
+            mode=pedagogical_mode,
+            verification_hint=verification_hint,
+        )
+        try:
+            msg = await active_llm.ainvoke(msgs)
+        except _LLM_CONNECTION_ERRORS as exc:
+            logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
+            raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
+        return str(msg.content).strip()
+
+    def _bind_session_headers(
+        self, llm: BaseChatModel, conversation_id: str | None
+    ) -> BaseChatModel:
+        """Adjunta headers de sesión AgentScope para agrupar llamadas por conversación."""
+        if not conversation_id or getattr(llm, "_llm_type", None) != "openai-chat":
+            return llm
+        headers: dict[str, str] = {"X-AgentScope-Session": f"techdoc-{conversation_id}"}
+        if self.conversation_service is not None:
+            try:
+                conv = self.conversation_service.get_conversation(conversation_id)
+                title = " ".join((conv.title or "").split())[:120]
+                if title:
+                    headers["X-AgentScope-Title"] = title
+            except Exception:
+                pass
+        return llm.bind(extra_headers=headers)  # type: ignore[return-value]
 
     def _condense_question(
         self, history: list[tuple[str, str]], question: str, llm: BaseChatModel | None = None
@@ -282,6 +408,7 @@ class RAGService:
         strict_mode: bool = False,
         verification_hint: str | None = None,
         llm: BaseChatModel | None = None,
+        image_data_uri: str | None = None,
     ) -> str:
         active_llm = llm or self.llm
         try:
@@ -301,7 +428,11 @@ class RAGService:
             if history:
                 chain_input["history"] = format_history(history)
 
-            msg = (prompt_template | active_llm).invoke(chain_input)
+            if image_data_uri:
+                msgs = build_multimodal_rag_messages(prompt_template, chain_input, image_data_uri)
+                msg = active_llm.invoke(msgs)
+            else:
+                msg = (prompt_template | active_llm).invoke(chain_input)
         except _LLM_CONNECTION_ERRORS as exc:
             logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
             raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
@@ -316,6 +447,7 @@ class RAGService:
         strict_mode: bool = False,
         verification_hint: str | None = None,
         llm: BaseChatModel | None = None,
+        image_data_uri: str | None = None,
     ) -> str:
         active_llm = llm or self.llm
         try:
@@ -335,7 +467,11 @@ class RAGService:
             if history:
                 chain_input["history"] = format_history(history)
 
-            msg = await (prompt_template | active_llm).ainvoke(chain_input)
+            if image_data_uri:
+                msgs = build_multimodal_rag_messages(prompt_template, chain_input, image_data_uri)
+                msg = await active_llm.ainvoke(msgs)
+            else:
+                msg = await (prompt_template | active_llm).ainvoke(chain_input)
         except _LLM_CONNECTION_ERRORS as exc:
             logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
             raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
@@ -382,6 +518,7 @@ class RAGService:
         question: str,
         result: QueryResult,
         kb_id: str,
+        attachments: list[dict] | None = None,
     ) -> None:
         if conversation_id and self.conversation_service is not None:
             self.conversation_service.record_turn(
@@ -396,6 +533,7 @@ class RAGService:
                 kb_id=kb_id,
                 pedagogical_mode=result.pedagogical_mode,
                 strict_mode=result.strict_mode,
+                attachments=attachments,
             )
 
     def _resolve_kb(self, knowledge_base_id: str | None) -> tuple[str, str, bool]:
@@ -535,6 +673,44 @@ class RAGService:
             verification_data=tool_data,
         )
 
+    def _build_visual_direct_result(
+        self,
+        answer: str,
+        question: str,
+        retrieved: list[SourceHit],
+        hits: list[tuple[Document, float]],
+        retrieval_ms: int,
+        t1: float,
+        kb_id: str,
+        conversation_id: str | None = None,
+        pedagogical_mode: str = "auto",
+        strict_mode: bool = False,
+        tool_data: dict[str, Any] | None = None,
+    ) -> QueryResult:
+        generation_ms = int((time.perf_counter() - t1) * 1000)
+        self._log(
+            question,
+            retrieval_ms,
+            generation_ms,
+            len(retrieved),
+            len(hits),
+            "visual_direct",
+            0,
+            kb_id=kb_id,
+        )
+        return QueryResult(
+            answer,
+            True,
+            sources=[],
+            retrieved=retrieved,
+            reason="visual_direct",
+            knowledge_base_id=kb_id,
+            conversation_id=conversation_id,
+            pedagogical_mode=pedagogical_mode,
+            strict_mode=strict_mode,
+            verification_data=tool_data,
+        )
+
     def _finalize_generation(
         self,
         text: str,
@@ -552,8 +728,32 @@ class RAGService:
         verification_hint: str | None = None,
         tool_data: dict[str, Any] | None = None,
         llm: BaseChatModel | None = None,
+        image_data_uri: str | None = None,
     ) -> QueryResult:
         """Política unificada de validación de citas, reintento guiado, abstención y logging."""
+        if image_data_uri and NO_EVIDENCE in text and not strict_mode:
+            direct_text = self._generate_visual_direct(
+                question=question,
+                image_data_uri=image_data_uri,
+                history=history,
+                pedagogical_mode=pedagogical_mode,
+                verification_hint=verification_hint,
+                llm=llm,
+            )
+            return self._build_visual_direct_result(
+                direct_text,
+                question,
+                retrieved,
+                hits,
+                retrieval_ms,
+                t1,
+                kb_id,
+                conversation_id=conversation_id,
+                pedagogical_mode=pedagogical_mode,
+                strict_mode=strict_mode,
+                tool_data=tool_data,
+            )
+
         if NO_EVIDENCE not in text and not extract_citations(text):
             # el modelo olvidó citar: un reintento con recordatorio
             text = self._generate(
@@ -564,7 +764,28 @@ class RAGService:
                 strict_mode=strict_mode,
                 verification_hint=verification_hint,
                 llm=llm,
+                image_data_uri=image_data_uri,
             )
+
+        if image_data_uri and NO_EVIDENCE not in text and not strict_mode:
+            valid_ids = {h.id for h in retrieved}
+            cited = [n for n in extract_citations(text) if n in valid_ids]
+            if not cited:
+                clean_text = strip_invalid_citations(text, valid_ids)
+                return self._build_visual_direct_result(
+                    clean_text,
+                    question,
+                    retrieved,
+                    hits,
+                    retrieval_ms,
+                    t1,
+                    kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=pedagogical_mode,
+                    strict_mode=strict_mode,
+                    tool_data=tool_data,
+                )
+
         return self._postprocess_generation(
             text,
             question,
@@ -596,8 +817,32 @@ class RAGService:
         verification_hint: str | None = None,
         tool_data: dict[str, Any] | None = None,
         llm: BaseChatModel | None = None,
+        image_data_uri: str | None = None,
     ) -> QueryResult:
         """Versión asíncrona no bloqueante de finalización para streaming SSE."""
+        if image_data_uri and NO_EVIDENCE in text and not strict_mode:
+            direct_text = await self._agenerate_visual_direct(
+                question=question,
+                image_data_uri=image_data_uri,
+                history=history,
+                pedagogical_mode=pedagogical_mode,
+                verification_hint=verification_hint,
+                llm=llm,
+            )
+            return self._build_visual_direct_result(
+                direct_text,
+                question,
+                retrieved,
+                hits,
+                retrieval_ms,
+                t1,
+                kb_id,
+                conversation_id=conversation_id,
+                pedagogical_mode=pedagogical_mode,
+                strict_mode=strict_mode,
+                tool_data=tool_data,
+            )
+
         if NO_EVIDENCE not in text and not extract_citations(text):
             # el modelo olvidó citar: un reintento con recordatorio
             text = await self._agenerate(
@@ -608,7 +853,28 @@ class RAGService:
                 strict_mode=strict_mode,
                 verification_hint=verification_hint,
                 llm=llm,
+                image_data_uri=image_data_uri,
             )
+
+        if image_data_uri and NO_EVIDENCE not in text and not strict_mode:
+            valid_ids = {h.id for h in retrieved}
+            cited = [n for n in extract_citations(text) if n in valid_ids]
+            if not cited:
+                clean_text = strip_invalid_citations(text, valid_ids)
+                return self._build_visual_direct_result(
+                    clean_text,
+                    question,
+                    retrieved,
+                    hits,
+                    retrieval_ms,
+                    t1,
+                    kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=pedagogical_mode,
+                    strict_mode=strict_mode,
+                    tool_data=tool_data,
+                )
+
         return self._postprocess_generation(
             text,
             question,
@@ -632,7 +898,11 @@ class RAGService:
         pedagogical_mode: str | None = None,
         strict_mode: bool | None = None,
         llm_profile: str | None = None,
+        image: ValidatedImage | None = None,
     ) -> QueryResult:
+        if image is not None:
+            self.validate_vision_profile(llm_profile)
+
         resolved_mode = (
             pedagogical_mode
             if pedagogical_mode is not None
@@ -641,14 +911,19 @@ class RAGService:
         resolved_strict = (
             strict_mode if strict_mode is not None else self.settings.default_strict_mode
         )
+        display_question = question.strip()
+        effective_question = (
+            display_question or DEFAULT_IMAGE_QUESTION if image is not None else question
+        )
 
         resolved_kb, history = self._validate_and_resolve_conv_kb(
             conversation_id, knowledge_base_id
         )
         kb_id, kb_name, is_empty_kb = self._resolve_kb(resolved_kb)
-        if is_empty_kb:
+
+        if is_empty_kb and (image is None or resolved_strict):
             msg = f"La base '{kb_name}' no contiene documentos cargados."
-            self._log(question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
+            self._log(effective_question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
             result = QueryResult(
                 None,
                 False,
@@ -659,11 +934,57 @@ class RAGService:
                 pedagogical_mode=resolved_mode,
                 strict_mode=resolved_strict,
             )
-            self._save_turn(conversation_id, question, result, kb_id)
+            attachments = self._prepare_attachments(conversation_id, image, "")
+            self._save_turn(
+                conversation_id, display_question, result, kb_id, attachments=attachments
+            )
             return result
 
-        active_llm = self._resolve_llm(llm_profile)
-        search_query = self._condense_question(history, question, llm=active_llm)
+        active_llm = self._bind_session_headers(self._resolve_llm(llm_profile), conversation_id)
+
+        image_description = ""
+        if image is not None:
+            image_description = self._extract_image_description(
+                image, effective_question, llm=active_llm
+            )
+        attachments = self._prepare_attachments(conversation_id, image, image_description)
+
+        query_for_search = (
+            f"{effective_question}\n{image_description}".strip()
+            if image is not None
+            else effective_question
+        )
+
+        if is_empty_kb and image is not None:
+            verification_hint, tool_data = self._detect_and_run_tools(query_for_search)
+            t1 = time.perf_counter()
+            direct_text = self._generate_visual_direct(
+                question=effective_question,
+                image_data_uri=image.data_uri,
+                history=history,
+                pedagogical_mode=resolved_mode,
+                verification_hint=verification_hint,
+                llm=active_llm,
+            )
+            result = self._build_visual_direct_result(
+                direct_text,
+                effective_question,
+                [],
+                [],
+                0,
+                t1,
+                kb_id,
+                conversation_id=conversation_id,
+                pedagogical_mode=resolved_mode,
+                strict_mode=resolved_strict,
+                tool_data=tool_data,
+            )
+            self._save_turn(
+                conversation_id, display_question, result, kb_id, attachments=attachments
+            )
+            return result
+
+        search_query = self._condense_question(history, query_for_search, llm=active_llm)
         step_back_query = None
         if self.settings.enable_step_back:
             step_back_query = self._step_back_question(search_query, llm=active_llm)
@@ -672,12 +993,49 @@ class RAGService:
             search_query, top_k, kb_id=kb_id, step_back_query=step_back_query
         )
         if not hits:
+            if image is not None and not resolved_strict:
+                verification_hint, tool_data = self._detect_and_run_tools(search_query)
+                t1 = time.perf_counter()
+                direct_text = self._generate_visual_direct(
+                    question=effective_question,
+                    image_data_uri=image.data_uri,
+                    history=history,
+                    pedagogical_mode=resolved_mode,
+                    verification_hint=verification_hint,
+                    llm=active_llm,
+                )
+                result = self._build_visual_direct_result(
+                    direct_text,
+                    effective_question,
+                    retrieved,
+                    hits,
+                    retrieval_ms,
+                    t1,
+                    kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                    tool_data=tool_data,
+                )
+                self._save_turn(
+                    conversation_id, display_question, result, kb_id, attachments=attachments
+                )
+                return result
+
             msg = (
                 f"No se encontró evidencia suficiente en la base '{kb_name}'."
                 if self.kb_service is not None
                 else MESSAGES["below_threshold"]
             )
-            self._log(question, retrieval_ms, 0, len(retrieved), 0, "below_threshold", kb_id=kb_id)
+            self._log(
+                effective_question,
+                retrieval_ms,
+                0,
+                len(retrieved),
+                0,
+                "below_threshold",
+                kb_id=kb_id,
+            )
             result = QueryResult(
                 None,
                 False,
@@ -688,25 +1046,29 @@ class RAGService:
                 pedagogical_mode=resolved_mode,
                 strict_mode=resolved_strict,
             )
-            self._save_turn(conversation_id, question, result, kb_id)
+            self._save_turn(
+                conversation_id, display_question, result, kb_id, attachments=attachments
+            )
             return result
 
         verification_hint, tool_data = self._detect_and_run_tools(search_query)
         context = format_context(hits)
+        image_data_uri = image.data_uri if image is not None else None
         t1 = time.perf_counter()
         text = self._generate(
             context,
-            question,
+            effective_question,
             history=history,
             pedagogical_mode=resolved_mode,
             strict_mode=resolved_strict,
             verification_hint=verification_hint,
             llm=active_llm,
+            image_data_uri=image_data_uri,
         )
         result = self._finalize_generation(
             text,
             context,
-            question,
+            effective_question,
             retrieved,
             hits,
             retrieval_ms,
@@ -719,8 +1081,11 @@ class RAGService:
             verification_hint=verification_hint,
             tool_data=tool_data,
             llm=active_llm,
+            image_data_uri=image_data_uri,
         )
-        self._save_turn(conversation_id, question, result, kb_id)
+        self._save_turn(
+            conversation_id, display_question, result, kb_id, attachments=attachments
+        )
         return result
 
     @staticmethod
@@ -734,13 +1099,15 @@ class RAGService:
         pedagogical_mode: str = "auto",
         strict_mode: bool = False,
         verification_data: dict[str, Any] | None = None,
+        grounded: bool | None = None,
     ) -> dict:
         """Evento final del stream. Mismo contrato para éxito y para toda abstención."""
         sources = sources or []
+        resolved_grounded = (reason is None) if grounded is None else grounded
         default_msg = MESSAGES.get(reason) if reason else None
         resolved_msg = message if message is not None else default_msg
         data: dict[str, Any] = {
-            "grounded": reason is None,
+            "grounded": resolved_grounded,
             "reason": reason,
             "message": resolved_msg,
             "answer": answer,
@@ -761,6 +1128,85 @@ class RAGService:
             "data": data,
         }
 
+    async def _stream_visual_direct(
+        self,
+        *,
+        effective_question: str,
+        display_question: str,
+        image: ValidatedImage,
+        history: list[tuple[str, str]],
+        retrieved: list[SourceHit],
+        hits: list[tuple[Document, float]],
+        retrieval_ms: int,
+        kb_id: str,
+        conversation_id: str | None,
+        pedagogical_mode: str,
+        strict_mode: bool,
+        verification_hint: str | None,
+        tool_data: dict[str, Any],
+        active_llm: BaseChatModel,
+        attachments: list[dict] | None,
+    ) -> AsyncIterator[dict]:
+        msgs = build_visual_direct_messages(
+            question=effective_question,
+            image_data_uri=image.data_uri,
+            history=history,
+            mode=pedagogical_mode,
+            verification_hint=verification_hint,
+        )
+        full_text: list[str] = []
+        t1 = time.perf_counter()
+        try:
+            async for chunk in active_llm.astream(msgs):
+                content = chunk.content if hasattr(chunk, "content") else str(chunk)
+                if content:
+                    full_text.append(content)
+                    yield {"event": "token", "data": {"token": content}}
+        except _LLM_CONNECTION_ERRORS as exc:
+            logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
+            self._log(
+                effective_question,
+                retrieval_ms,
+                int((time.perf_counter() - t1) * 1000),
+                len(retrieved),
+                len(hits),
+                "llm_unavailable",
+                kb_id=kb_id,
+            )
+            yield {
+                "event": "error",
+                "data": {"error": "llm_unavailable", "detail": _LLM_UNAVAILABLE_MSG},
+            }
+            return
+
+        accumulated = "".join(full_text).strip()
+        result = self._build_visual_direct_result(
+            accumulated,
+            effective_question,
+            retrieved,
+            hits,
+            retrieval_ms,
+            t1,
+            kb_id,
+            conversation_id=conversation_id,
+            pedagogical_mode=pedagogical_mode,
+            strict_mode=strict_mode,
+            tool_data=tool_data,
+        )
+        self._save_turn(conversation_id, display_question, result, kb_id, attachments=attachments)
+        yield self._end_event(
+            result.reason,
+            answer=result.answer,
+            sources=[],
+            cited=[],
+            message=result.message,
+            conversation_id=conversation_id,
+            pedagogical_mode=pedagogical_mode,
+            strict_mode=strict_mode,
+            verification_data=tool_data,
+            grounded=result.grounded,
+        )
+
     async def stream_answer(
         self,
         question: str,
@@ -770,6 +1216,7 @@ class RAGService:
         pedagogical_mode: str | None = None,
         strict_mode: bool | None = None,
         llm_profile: str | None = None,
+        image: ValidatedImage | None = None,
     ) -> AsyncIterator[dict]:
         """Transmite la respuesta token a token como eventos Server-Sent Events (SSE).
 
@@ -777,6 +1224,9 @@ class RAGService:
         message/answer/sources/cited_ids/conversation_id). `error` queda reservado a fallos
         reales (LLM caído).
         """
+        if image is not None:
+            self.validate_vision_profile(llm_profile)
+
         resolved_mode = (
             pedagogical_mode
             if pedagogical_mode is not None
@@ -785,14 +1235,18 @@ class RAGService:
         resolved_strict = (
             strict_mode if strict_mode is not None else self.settings.default_strict_mode
         )
+        display_question = question.strip()
+        effective_question = (
+            display_question or DEFAULT_IMAGE_QUESTION if image is not None else question
+        )
 
         resolved_kb, history = self._validate_and_resolve_conv_kb(
             conversation_id, knowledge_base_id
         )
         kb_id, kb_name, is_empty_kb = self._resolve_kb(resolved_kb)
-        if is_empty_kb:
+        if is_empty_kb and (image is None or resolved_strict):
             msg = f"La base '{kb_name}' no contiene documentos cargados."
-            self._log(question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
+            self._log(effective_question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
             empty_res = QueryResult(
                 None,
                 False,
@@ -803,7 +1257,10 @@ class RAGService:
                 pedagogical_mode=resolved_mode,
                 strict_mode=resolved_strict,
             )
-            self._save_turn(conversation_id, question, empty_res, kb_id)
+            attachments = self._prepare_attachments(conversation_id, image, "")
+            self._save_turn(
+                conversation_id, display_question, empty_res, kb_id, attachments=attachments
+            )
             yield self._end_event(
                 "empty_knowledge_base",
                 message=msg,
@@ -814,10 +1271,47 @@ class RAGService:
             return
 
         try:
-            active_llm = self._resolve_llm(llm_profile)
-            search_query = await self._acondense_question(history, question, llm=active_llm)
+            active_llm = self._bind_session_headers(
+                self._resolve_llm(llm_profile), conversation_id
+            )
+            image_description = ""
+            if image is not None:
+                image_description = await self._aextract_image_description(
+                    image, effective_question, llm=active_llm
+                )
+            attachments = self._prepare_attachments(conversation_id, image, image_description)
+            query_for_search = (
+                f"{effective_question}\n{image_description}".strip()
+                if image is not None
+                else effective_question
+            )
+            if is_empty_kb and image is not None:
+                verification_hint, tool_data = self._detect_and_run_tools(query_for_search)
+                async for item in self._stream_visual_direct(
+                    effective_question=effective_question,
+                    display_question=display_question,
+                    image=image,
+                    history=history,
+                    retrieved=[],
+                    hits=[],
+                    retrieval_ms=0,
+                    kb_id=kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                    verification_hint=verification_hint,
+                    tool_data=tool_data,
+                    active_llm=active_llm,
+                    attachments=attachments,
+                ):
+                    yield item
+                return
+
+            search_query = await self._acondense_question(
+                history, query_for_search, llm=active_llm
+            )
         except LLMUnavailableError as exc:
-            self._log(question, 0, 0, 0, 0, "llm_unavailable", kb_id=kb_id)
+            self._log(effective_question, 0, 0, 0, 0, "llm_unavailable", kb_id=kb_id)
             yield {"event": "error", "data": {"error": "llm_unavailable", "detail": str(exc)}}
             return
 
@@ -829,12 +1323,42 @@ class RAGService:
             search_query, top_k, kb_id=kb_id, step_back_query=step_back_query
         )
         if not hits:
+            if image is not None and not resolved_strict:
+                verification_hint, tool_data = self._detect_and_run_tools(search_query)
+                async for item in self._stream_visual_direct(
+                    effective_question=effective_question,
+                    display_question=display_question,
+                    image=image,
+                    history=history,
+                    retrieved=retrieved,
+                    hits=hits,
+                    retrieval_ms=retrieval_ms,
+                    kb_id=kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                    verification_hint=verification_hint,
+                    tool_data=tool_data,
+                    active_llm=active_llm,
+                    attachments=attachments,
+                ):
+                    yield item
+                return
+
             msg = (
                 f"No se encontró evidencia suficiente en la base '{kb_name}'."
                 if self.kb_service is not None
                 else MESSAGES["below_threshold"]
             )
-            self._log(question, retrieval_ms, 0, len(retrieved), 0, "below_threshold", kb_id=kb_id)
+            self._log(
+                effective_question,
+                retrieval_ms,
+                0,
+                len(retrieved),
+                0,
+                "below_threshold",
+                kb_id=kb_id,
+            )
             below_res = QueryResult(
                 None,
                 False,
@@ -845,7 +1369,9 @@ class RAGService:
                 pedagogical_mode=resolved_mode,
                 strict_mode=resolved_strict,
             )
-            self._save_turn(conversation_id, question, below_res, kb_id)
+            self._save_turn(
+                conversation_id, display_question, below_res, kb_id, attachments=attachments
+            )
             yield self._end_event(
                 "below_threshold",
                 message=msg,
@@ -879,24 +1405,35 @@ class RAGService:
         else:
             prompt_template = PROMPT
 
-        chain = prompt_template | active_llm
-        chain_input: dict[str, Any] = {"context": context, "question": question}
+        chain_input: dict[str, Any] = {"context": context, "question": effective_question}
         if history:
             chain_input["history"] = format_history(history)
 
+        image_data_uri = image.data_uri if image is not None else None
         full_text = []
         t1 = time.perf_counter()
 
         try:
-            async for chunk in chain.astream(chain_input):
-                content = chunk.content if hasattr(chunk, "content") else str(chunk)
-                if content:
-                    full_text.append(content)
-                    yield {"event": "token", "data": {"token": content}}
+            if image_data_uri:
+                mm_messages = build_multimodal_rag_messages(
+                    prompt_template, chain_input, image_data_uri
+                )
+                async for chunk in active_llm.astream(mm_messages):
+                    content = chunk.content if hasattr(chunk, "content") else str(chunk)
+                    if content:
+                        full_text.append(content)
+                        yield {"event": "token", "data": {"token": content}}
+            else:
+                chain = prompt_template | active_llm
+                async for chunk in chain.astream(chain_input):
+                    content = chunk.content if hasattr(chunk, "content") else str(chunk)
+                    if content:
+                        full_text.append(content)
+                        yield {"event": "token", "data": {"token": content}}
         except _LLM_CONNECTION_ERRORS as exc:
             logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
             self._log(
-                question,
+                effective_question,
                 retrieval_ms,
                 int((time.perf_counter() - t1) * 1000),
                 len(retrieved),
@@ -915,7 +1452,7 @@ class RAGService:
             result = await self._afinalize_generation(
                 accumulated,
                 context,
-                question,
+                effective_question,
                 retrieved,
                 hits,
                 retrieval_ms,
@@ -928,10 +1465,11 @@ class RAGService:
                 verification_hint=verification_hint,
                 tool_data=tool_data,
                 llm=active_llm,
+                image_data_uri=image_data_uri,
             )
         except LLMUnavailableError as exc:
             self._log(
-                question,
+                effective_question,
                 retrieval_ms,
                 int((time.perf_counter() - t1) * 1000),
                 len(retrieved),
@@ -942,7 +1480,9 @@ class RAGService:
             yield {"event": "error", "data": {"error": "llm_unavailable", "detail": str(exc)}}
             return
 
-        self._save_turn(conversation_id, question, result, kb_id)
+        self._save_turn(
+            conversation_id, display_question, result, kb_id, attachments=attachments
+        )
         cited_ids = [s.id for s in result.sources]
         yield self._end_event(
             result.reason,
@@ -954,6 +1494,7 @@ class RAGService:
             pedagogical_mode=resolved_mode,
             strict_mode=resolved_strict,
             verification_data=tool_data,
+            grounded=result.grounded,
         )
 
     @staticmethod
