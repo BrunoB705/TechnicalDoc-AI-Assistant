@@ -1,7 +1,11 @@
+from typing import Any
+
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langchain_core.prompts import ChatPromptTemplate
 
 NO_EVIDENCE = "NO_EVIDENCE"
 CITATION_REMINDER = "\n\n(Recordá citar las fuentes usadas con [1], [2], etc.)"
+DEFAULT_IMAGE_QUESTION = "Analizá esta imagen y explicá qué se ve o cómo se resuelve."
 
 SYSTEM_PROMPT = f"""Sos un asistente de documentación técnica. Respondé basándote en el CONTEXTO.
 Reglas:
@@ -75,54 +79,57 @@ def format_history(history: list[tuple[str, str]]) -> str:
     )
 
 
+_PEDAGOGICAL_MODE_INSTRUCTIONS: dict[str, str] = {
+    "explain": (
+        "MODO EXPLICAR:\n"
+        "- Proporcioná explicaciones claras, definiciones rigurosas, analogías y ejemplos.\n"
+        "- Citá las fuentes conceptuales de la KB donde se definen los temas."
+    ),
+    "solve": (
+        "MODO RESOLVER:\n"
+        "- Desarrollá el ejercicio o cálculo paso a paso, mostrando fórmulas y operaciones "
+        "intermedias.\n"
+        "- Desglosá con precisión los campos, bits o resultados numéricos.\n"
+        "- Citá con [1], [2] las reglas o estándares de la KB utilizados para resolverlo."
+    ),
+    "hint": (
+        "MODO PISTAS:\n"
+        "- El estudiante desea aprender y resolverlo por sí mismo.\n"
+        "- NUNCA des la solución completa ni el resultado final en este turno.\n"
+        "- Proveé una pista graduada (conceptual o de procedimiento) o una pregunta guía "
+        "para el siguiente paso."
+    ),
+    "check": (
+        "MODO CORREGIR:\n"
+        "- El usuario presenta su intento, pasos o respuesta.\n"
+        "- Destacá primero lo que esté correcto.\n"
+        "- Si hay un error, clasificalo con claridad (error conceptual, error procedimental "
+        "o error aritmético).\n"
+        "- Explicá por qué es incorrecto y cómo subsanarlo sin dar necesariamente toda la "
+        "solución de golpe."
+    ),
+    "auto": (
+        "MODO AUTOMÁTICO:\n"
+        "- Infiere la intención pedagógica del usuario a partir de su consulta:\n"
+        "  * Si pide resolver ('calculame', 'cuánto da', 'resolvé'): actuá en modo resolver.\n"
+        "  * Si pide ayuda ('dame una pista', 'cómo empiezo'): actuá en modo pistas sin "
+        "revelar la solución final.\n"
+        "  * Si muestra su intento ('hice esto', 'me dio X', '¿está bien?'): actuá en modo "
+        "corregir.\n"
+        "  * Si pide explicaciones conceptuales: actuá en modo explicar."
+    ),
+}
+
+
 def build_professor_system_prompt(
     mode: str = "auto",
     strict_mode: bool = False,
     verification_hint: str | None = None,
 ) -> str:
     """Construye dinámicamente el prompt del sistema para el rol de Profesor."""
-    mode_instructions = {
-        "explain": (
-            "MODO EXPLICAR:\n"
-            "- Proporcioná explicaciones claras, definiciones rigurosas, analogías y ejemplos.\n"
-            "- Citá las fuentes conceptuales de la KB donde se definen los temas."
-        ),
-        "solve": (
-            "MODO RESOLVER:\n"
-            "- Desarrollá el ejercicio o cálculo paso a paso, mostrando fórmulas y operaciones "
-            "intermedias.\n"
-            "- Desglosá con precisión los campos, bits o resultados numéricos.\n"
-            "- Citá con [1], [2] las reglas o estándares de la KB utilizados para resolverlo."
-        ),
-        "hint": (
-            "MODO PISTAS:\n"
-            "- El estudiante desea aprender y resolverlo por sí mismo.\n"
-            "- NUNCA des la solución completa ni el resultado final en este turno.\n"
-            "- Proveé una pista graduada (conceptual o de procedimiento) o una pregunta guía "
-            "para el siguiente paso."
-        ),
-        "check": (
-            "MODO CORREGIR:\n"
-            "- El usuario presenta su intento, pasos o respuesta.\n"
-            "- Destacá primero lo que esté correcto.\n"
-            "- Si hay un error, clasificalo con claridad (error conceptual, error procedimental "
-            "o error aritmético).\n"
-            "- Explicá por qué es incorrecto y cómo subsanarlo sin dar necesariamente toda la "
-            "solución de golpe."
-        ),
-        "auto": (
-            "MODO AUTOMÁTICO:\n"
-            "- Infiere la intención pedagógica del usuario a partir de su consulta:\n"
-            "  * Si pide resolver ('calculame', 'cuánto da', 'resolvé'): actuá en modo resolver.\n"
-            "  * Si pide ayuda ('dame una pista', 'cómo empiezo'): actuá en modo pistas sin "
-            "revelar la solución final.\n"
-            "  * Si muestra su intento ('hice esto', 'me dio X', '¿está bien?'): actuá en modo "
-            "corregir.\n"
-            "  * Si pide explicaciones conceptuales: actuá en modo explicar."
-        ),
-    }
-
-    selected_mode_rule = mode_instructions.get(mode.lower(), mode_instructions["auto"])
+    selected_mode_rule = _PEDAGOGICAL_MODE_INSTRUCTIONS.get(
+        mode.lower(), _PEDAGOGICAL_MODE_INSTRUCTIONS["auto"]
+    )
 
     if strict_mode:
         grounding_rule = (
@@ -202,3 +209,98 @@ def build_professor_prompt(
             ("human", "CONTEXTO:\n{context}\n\nPREGUNTA: {question}"),
         ]
     )
+
+
+VISION_EXTRACT_SYSTEM_PROMPT = """Sos un extractor técnico preciso de contenido visual.
+Tu tarea es describir la imagen adjunta en texto plano y conciso para buscar documentación \
+relacionada y conservar contexto de conversación.
+Incluí:
+1. Transcripción fiel de texto, código, errores, fórmulas, números o enunciados visibles.
+2. Descripción breve de diagramas, tablas, circuitos o gráficos si los hay.
+3. Conceptos o palabras clave técnicas centrales que describan el tema.
+No resuelvas el problema todavía; respondé en español en un párrafo o viñetas breves."""
+
+
+def build_vision_extract_messages(image_data_uri: str, question: str) -> list[BaseMessage]:
+    """Construye los mensajes para extraer una transcripción/descripción estructurada."""
+    user_text = (
+        f"Pregunta del usuario: {question.strip()}\n"
+        if question and question.strip()
+        else ""
+    ) + "Describí y transcribí el contenido técnico de esta imagen."
+    return [
+        SystemMessage(content=VISION_EXTRACT_SYSTEM_PROMPT),
+        HumanMessage(
+            content=[
+                {"type": "text", "text": user_text},
+                {"type": "image_url", "image_url": {"url": image_data_uri}},
+            ]
+        ),
+    ]
+
+
+def build_visual_direct_messages(
+    question: str,
+    image_data_uri: str,
+    history: list[tuple[str, str]] | None = None,
+    mode: str = "auto",
+    verification_hint: str | None = None,
+) -> list[BaseMessage]:
+    """Construye los mensajes para analizar y explicar una imagen sin coincidencias en la KB."""
+    selected_mode_rule = _PEDAGOGICAL_MODE_INSTRUCTIONS.get(
+        mode.lower(), _PEDAGOGICAL_MODE_INSTRUCTIONS["auto"]
+    )
+    verification_section = ""
+    if verification_hint:
+        verification_section = (
+            f"\nDATOS DE VERIFICACIÓN COMPUTACIONAL DETERMINISTA:\n"
+            f"{verification_hint}\n"
+            f"Usá estos valores calculados para asegurar máxima precisión en tu respuesta.\n"
+        )
+
+    system_text = f"""Sos el Profesor, un tutor pedagógico de IA multimodal.
+No se encontraron apuntes coincidentes en la base de conocimiento activa, así que debés \
+analizar la imagen adjunta directamente y explicar qué ves o cómo se resuelve.
+
+{selected_mode_rule}
+{verification_section}
+Reglas operativas:
+- Basate en lo que observás en la imagen y en tu conocimiento técnico sólido.
+- No inventes citas [1], [2] a documentos inexistentes.
+- Respondé en el mismo idioma de la pregunta (o español si no se especificó).
+- Mantené un tono claro, didáctico y riguroso.
+- Para fórmulas LaTeX usá $$...$$ en bloque y $...$ inline (evitá \\[...\\] o \\(...\\))."""
+
+    human_text = f"PREGUNTA: {question}"
+    if history:
+        human_text = f"HISTORIAL DE CONVERSACIÓN:\n{format_history(history)}\n\n{human_text}"
+
+    return [
+        SystemMessage(content=system_text),
+        HumanMessage(
+            content=[
+                {"type": "text", "text": human_text},
+                {"type": "image_url", "image_url": {"url": image_data_uri}},
+            ]
+        ),
+    ]
+
+
+def build_multimodal_rag_messages(
+    prompt_template: ChatPromptTemplate,
+    chain_input: dict[str, Any],
+    image_data_uri: str,
+) -> list[BaseMessage]:
+    """Formatea un prompt RAG existente y adjunta la imagen al último HumanMessage."""
+    messages = prompt_template.format_messages(**chain_input)
+    if not messages:
+        return messages
+    last = messages[-1]
+    text_part = last.content if isinstance(last.content, str) else str(last.content)
+    messages[-1] = HumanMessage(
+        content=[
+            {"type": "text", "text": text_part},
+            {"type": "image_url", "image_url": {"url": image_data_uri}},
+        ]
+    )
+    return messages
