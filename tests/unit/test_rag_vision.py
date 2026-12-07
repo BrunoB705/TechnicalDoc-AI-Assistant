@@ -47,7 +47,8 @@ class FakeVisionLLM(BaseChatModel):
         **kwargs: Any,
     ) -> ChatResult:
         self.calls.append(messages)
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=self._next_text()))])
+        msg = AIMessage(content=self._next_text())
+        return ChatResult(generations=[ChatGeneration(message=msg)])
 
     async def _agenerate(
         self,

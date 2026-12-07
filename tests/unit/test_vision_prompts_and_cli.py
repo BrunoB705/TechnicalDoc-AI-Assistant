@@ -65,7 +65,10 @@ def test_opencode_cli_passes_temp_file_and_cleans_up():
             {"type": "image_url", "image_url": {"url": PNG_URI}},
         ]
     )
-    with patch("shutil.which", return_value="opencode"), patch("subprocess.run", side_effect=fake_run):
+    with (
+        patch("shutil.which", return_value="opencode"),
+        patch("subprocess.run", side_effect=fake_run),
+    ):
         res = model._generate([msg])
 
     assert res.generations[0].message.content == "Respuesta visual"

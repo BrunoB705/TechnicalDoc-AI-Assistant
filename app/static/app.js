@@ -21,6 +21,9 @@ let selectedPedagogicalMode = "auto";
 let isStrictMode = false;
 let selectedLlmProfile = "local";
 let llmProfileInitialized = false;
+let pendingImage = null;
+let visionProfiles = new Set(["opencode"]);
+let visionNoticeTimer = null;
 
 // Configuración de Markdown (Marked) y fórmulas (KaTeX)
 if (typeof marked !== "undefined") {
@@ -143,8 +146,17 @@ function normalizeMathDelimiters(text) {
   const parts = text.split(codeBlockRegex);
   for (let i = 0; i < parts.length; i += 2) {
     parts[i] = parts[i]
-      .replace(/\\\[([\s\S]*?)\\\]/g, (match, formula) => `$$${formula.trim()}$$`)
-      .replace(/\\\(([\s\S]*?)\\\)/g, (match, formula) => `$${formula.trim()}$`);
+      .replace(/\\\[([\s\S]*?)\\\]/g, (match, formula) => {
+        const trimmed = formula.trim();
+        return trimmed.includes("\n") ? `\n$$\n${trimmed}\n$$\n` : `$$${trimmed}$$`;
+      })
+      .replace(/\\\(([\s\S]*?)\\\)/g, (match, formula) => `$${formula.trim()}$`)
+      .replace(/\$\$([\s\S]*?)\$\$/g, (match, formula) => {
+        if (formula.includes("\n")) {
+          return `\n$$\n${formula.trim()}\n$$\n`;
+        }
+        return match;
+      });
   }
   return parts.join("");
 }
@@ -253,6 +265,9 @@ async function checkHealth() {
       if (pr.ok) {
         const pdata = await pr.json();
         const opencodeConfigured = Boolean(pdata.opencode_configured);
+        if (Array.isArray(pdata.vision_profiles)) {
+          visionProfiles = new Set(pdata.vision_profiles);
+        }
         const opencodeBtn = document.querySelector('.llm-chip[data-llm="opencode"]');
         if (opencodeBtn) {
           opencodeBtn.disabled = !opencodeConfigured;
@@ -265,6 +280,8 @@ async function checkHealth() {
             pdata.default === "opencode" && opencodeConfigured ? "opencode" : "local";
           setActiveLlmProfile(initialProfile);
           llmProfileInitialized = true;
+        } else {
+          syncImageControlsWithProfile();
         }
       }
     } catch {
@@ -439,6 +456,7 @@ async function loadConversations() {
 function startNewChat() {
   activeConversationId = null;
   currentConversationMessages = [];
+  clearPendingImage();
   renderConversationsList();
   messagesEl.replaceChildren(
     el("div", "empty", "Hacé una pregunta sobre los documentos de la base seleccionada.")
@@ -478,6 +496,11 @@ function renderHistoricalBotMessage(m) {
     metaInfo += ` · 🔒 Estricto`;
   }
   extra.appendChild(el("div", "meta", metaInfo));
+  if (m.reason === "visual_direct") {
+    extra.appendChild(
+      el("div", "visual-direct-badge", "👁️ Análisis visual directo (sin coincidencias en la KB)")
+    );
+  }
   messagesEl.appendChild(bubble);
 }
 
@@ -514,8 +537,12 @@ async function selectConversation(convId) {
       for (const m of msgs) {
         if (m.role === "user") {
           lastUserQuestion = m.content || "";
-          addUserMessage(lastUserQuestion);
-          currentConversationMessages.push({ role: "user", content: lastUserQuestion });
+          const attachments = m.attachments || [];
+          addUserMessage(lastUserQuestion, attachments);
+          currentConversationMessages.push({
+            role: "user",
+            content: lastUserQuestion || (attachments.length ? "[Imagen adjunta]" : ""),
+          });
         } else if (m.role === "assistant") {
           renderHistoricalBotMessage(m);
           const botText = (m.content || m.message || "").trim();
@@ -557,9 +584,36 @@ $("new-chat-btn")?.addEventListener("click", () => startNewChat());
 // ---------- chat (SSE por fetch) ----------
 let counter = 0;
 
-function addUserMessage(text) {
+function openImageLightbox(src, alt) {
+  const dlg = $("image-lightbox");
+  const img = $("lightbox-img");
+  if (!dlg || !img || !src) return;
+  img.src = src;
+  img.alt = alt || "Imagen adjunta";
+  dlg.showModal();
+}
+
+function addUserMessage(text, attachments = []) {
   $("empty-hint")?.remove();
-  messagesEl.appendChild(el("div", "msg user", text));
+  const bubble = el("div", "msg user");
+  if (attachments && attachments.length) {
+    const attBox = el("div", "msg-attachments");
+    for (const att of attachments) {
+      if (!att?.url) continue;
+      const thumb = document.createElement("img");
+      thumb.className = "msg-thumb";
+      thumb.src = att.url;
+      thumb.alt = att.filename || "Imagen adjunta";
+      thumb.loading = "lazy";
+      thumb.addEventListener("click", () => openImageLightbox(att.url, thumb.alt));
+      attBox.appendChild(thumb);
+    }
+    bubble.appendChild(attBox);
+  }
+  if (text) {
+    bubble.appendChild(el("div", null, text));
+  }
+  messagesEl.appendChild(bubble);
   scrollDown();
 }
 
@@ -592,10 +646,10 @@ async function readSSE(response, onEvent) {
   }
 }
 
-async function ask(question, topK) {
+async function ask(question, topK, imageAttachment = null) {
   const msgId = `m${++counter}`;
   const bubble = el("div", "msg bot");
-  const textEl = el("div", "msg-text streaming");
+  const textEl = el("div", "msg-text streaming", imageAttachment ? "Analizando imagen..." : "");
   const extra = el("div");
   bubble.append(textEl, extra);
   messagesEl.appendChild(bubble);
@@ -631,7 +685,7 @@ async function ask(question, topK) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          title: question.slice(0, 60),
+          title: (question || "Consulta con imagen").slice(0, 60),
           knowledge_base_id: kbSnapshot,
         }),
       });
@@ -650,6 +704,13 @@ async function ask(question, topK) {
     };
     if (topK) body.top_k = topK;
     if (activeConversationId) body.conversation_id = activeConversationId;
+    if (imageAttachment) {
+      body.image = {
+        data_base64: imageAttachment.data_base64,
+        mime_type: imageAttachment.mime_type,
+        filename: imageAttachment.filename,
+      };
+    }
     const resp = await fetch("/query/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -706,6 +767,15 @@ async function ask(question, topK) {
           metaText += ` · 🔒 Estricto`;
         }
         extra.appendChild(el("div", "meta", metaText));
+        if (data.reason === "visual_direct") {
+          extra.appendChild(
+            el(
+              "div",
+              "visual-direct-badge",
+              "👁️ Análisis visual directo (sin coincidencias en la KB)"
+            )
+          );
+        }
         if (data.verification_data && Object.keys(data.verification_data).length > 0) {
           extra.appendChild(el("div", "verification-badge", "✓ Cálculo verificado"));
         }
@@ -727,14 +797,22 @@ async function ask(question, topK) {
 form.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const question = questionEl.value.trim();
-  if (question.length < 3) return;
+  const imageToSend = pendingImage;
+  if (question.length < 3 && !imageToSend) return;
   const k = parseInt($("top-k").value, 10);
   questionEl.value = "";
+  clearPendingImage();
   askBtn.disabled = true;
   if (downloadBtn) downloadBtn.disabled = true;
-  addUserMessage(question);
-  currentConversationMessages.push({ role: "user", content: question });
-  await ask(question, Number.isInteger(k) ? k : null);
+  const localAttachments = imageToSend
+    ? [{ url: imageToSend.previewUrl, filename: imageToSend.filename }]
+    : [];
+  addUserMessage(question, localAttachments);
+  currentConversationMessages.push({
+    role: "user",
+    content: question || "[Imagen adjunta]",
+  });
+  await ask(question, Number.isInteger(k) ? k : null, imageToSend);
   askBtn.disabled = false;
   if (downloadBtn) downloadBtn.disabled = currentConversationMessages.length === 0;
   questionEl.focus();
@@ -1003,6 +1081,187 @@ $("strict-mode-toggle")?.addEventListener("change", (e) => {
   isStrictMode = Boolean(e.target.checked);
 });
 
+function isVisionEnabled() {
+  return visionProfiles.has(selectedLlmProfile);
+}
+
+function showVisionNotice(text) {
+  const elNotice = $("vision-notice");
+  if (!elNotice) return;
+  if (visionNoticeTimer) clearTimeout(visionNoticeTimer);
+  elNotice.textContent = text;
+  elNotice.hidden = false;
+  visionNoticeTimer = setTimeout(() => {
+    elNotice.hidden = true;
+    elNotice.textContent = "";
+  }, 3500);
+}
+
+function clearPendingImage() {
+  pendingImage = null;
+  const bar = $("image-preview-bar");
+  const thumb = $("image-preview-thumb");
+  const meta = $("image-preview-meta");
+  const input = $("image-input");
+  if (bar) bar.hidden = true;
+  if (thumb) thumb.removeAttribute("src");
+  if (meta) meta.textContent = "";
+  if (input) input.value = "";
+}
+
+function syncImageControlsWithProfile() {
+  const enabled = isVisionEnabled();
+  const btn = $("attach-image-btn");
+  if (btn) {
+    btn.disabled = !enabled;
+    btn.title = enabled
+      ? "Adjuntar imagen (clic, Ctrl+V o arrastrar)"
+      : "Disponible solo con OpenCode Go";
+  }
+  if (!enabled && pendingImage) {
+    clearPendingImage();
+    showVisionNotice("Se quitó la imagen adjunta: esta función solo está disponible en OpenCode Go.");
+  }
+}
+
+async function compressImageFile(file) {
+  const MAX_SIDE = 1024;
+  let bitmap = null;
+  let imgEl = null;
+  let objUrl = null;
+  try {
+    let width;
+    let height;
+    if (typeof createImageBitmap === "function") {
+      bitmap = await createImageBitmap(file);
+      width = bitmap.width;
+      height = bitmap.height;
+    } else {
+      objUrl = URL.createObjectURL(file);
+      imgEl = await new Promise((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = reject;
+        im.src = objUrl;
+      });
+      width = imgEl.naturalWidth || imgEl.width;
+      height = imgEl.naturalHeight || imgEl.height;
+    }
+
+    const scale = Math.min(1, MAX_SIDE / Math.max(width, height));
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(bitmap || imgEl, 0, 0, targetW, targetH);
+
+    let dataUri = canvas.toDataURL("image/webp", 0.82);
+    let outMime = "image/webp";
+    if (!dataUri.startsWith("data:image/webp")) {
+      dataUri = canvas.toDataURL("image/jpeg", 0.85);
+      outMime = "image/jpeg";
+    }
+    const commaIdx = dataUri.indexOf(",");
+    const dataBase64 = commaIdx >= 0 ? dataUri.slice(commaIdx + 1) : dataUri;
+    const sizeBytes = Math.round((dataBase64.length * 3) / 4);
+    const ext = outMime === "image/webp" ? "webp" : "jpg";
+    const baseName = (file.name || "captura").replace(/\.[^.]+$/, "");
+    return {
+      data_base64: dataBase64,
+      mime_type: outMime,
+      filename: `${baseName}.${ext}`,
+      previewUrl: dataUri,
+      sizeBytes,
+    };
+  } finally {
+    if (bitmap && typeof bitmap.close === "function") bitmap.close();
+    if (objUrl) URL.revokeObjectURL(objUrl);
+  }
+}
+
+async function handleImageFile(file) {
+  if (!file) return;
+  if (!isVisionEnabled()) {
+    showVisionNotice("Adjuntar imágenes solo está disponible con el perfil OpenCode Go.");
+    return;
+  }
+  if (!file.type || !file.type.startsWith("image/")) {
+    showVisionNotice("Solo se admiten archivos de imagen (PNG, JPEG, WEBP o GIF).");
+    return;
+  }
+  try {
+    const compressed = await compressImageFile(file);
+    pendingImage = compressed;
+    const bar = $("image-preview-bar");
+    const thumb = $("image-preview-thumb");
+    const meta = $("image-preview-meta");
+    if (thumb) thumb.src = compressed.previewUrl;
+    if (meta) {
+      const kb = Math.max(1, Math.round(compressed.sizeBytes / 1024));
+      meta.textContent = `${compressed.filename} · ~${kb} KB (${compressed.mime_type.replace("image/", "").toUpperCase()})`;
+    }
+    if (bar) bar.hidden = false;
+  } catch (e) {
+    console.error("Error al procesar imagen:", e);
+    showVisionNotice("No se pudo procesar la imagen seleccionada.");
+  }
+}
+
+$("attach-image-btn")?.addEventListener("click", () => {
+  if (!isVisionEnabled()) {
+    showVisionNotice("Adjuntar imágenes solo está disponible con el perfil OpenCode Go.");
+    return;
+  }
+  $("image-input")?.click();
+});
+
+$("image-input")?.addEventListener("change", (ev) => {
+  const file = ev.target.files?.[0];
+  if (file) handleImageFile(file);
+});
+
+$("remove-image-btn")?.addEventListener("click", () => {
+  clearPendingImage();
+});
+
+questionEl.addEventListener("paste", (ev) => {
+  const items = ev.clipboardData?.items;
+  if (!items) return;
+  for (const item of items) {
+    if (item.type && item.type.startsWith("image/")) {
+      ev.preventDefault();
+      const file = item.getAsFile();
+      if (file) handleImageFile(file);
+      return;
+    }
+  }
+});
+
+form.addEventListener("dragover", (ev) => {
+  if (!ev.dataTransfer?.types?.includes("Files")) return;
+  ev.preventDefault();
+  if (isVisionEnabled()) form.classList.add("drag-over");
+});
+
+form.addEventListener("dragleave", () => {
+  form.classList.remove("drag-over");
+});
+
+form.addEventListener("drop", (ev) => {
+  form.classList.remove("drag-over");
+  const file = ev.dataTransfer?.files?.[0];
+  if (!file || !file.type?.startsWith("image/")) return;
+  ev.preventDefault();
+  handleImageFile(file);
+});
+
+$("lightbox-close")?.addEventListener("click", () => $("image-lightbox")?.close());
+$("image-lightbox")?.addEventListener("click", (ev) => {
+  if (ev.target === $("image-lightbox")) $("image-lightbox")?.close();
+});
+
 function setActiveLlmProfile(profile) {
   selectedLlmProfile = profile;
   document.querySelectorAll(".llm-chip").forEach((btn) => {
@@ -1010,6 +1269,7 @@ function setActiveLlmProfile(profile) {
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-checked", active ? "true" : "false");
   });
+  syncImageControlsWithProfile();
 }
 
 document.querySelectorAll(".llm-chip").forEach((btn) => {
@@ -1018,3 +1278,5 @@ document.querySelectorAll(".llm-chip").forEach((btn) => {
     setActiveLlmProfile(btn.dataset.llm || "local");
   });
 });
+
+syncImageControlsWithProfile();
