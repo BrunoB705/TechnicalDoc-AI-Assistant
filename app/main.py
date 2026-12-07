@@ -1,10 +1,12 @@
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import conversations, documents, health, knowledge_bases, query, ui
+from app.dependencies import get_mcp_manager
 from app.exceptions import (
     ConversationNotFoundError,
     DocumentNotFoundError,
@@ -26,9 +28,19 @@ from app.exceptions import (
 )
 
 
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    mcp_mgr = get_mcp_manager()
+    await mcp_mgr.start()
+    try:
+        yield
+    finally:
+        await mcp_mgr.close()
+
+
 def create_app() -> FastAPI:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    app = FastAPI(title="TechnicalDoc AI Assistant", version="1.0.0")
+    app = FastAPI(title="TechnicalDoc AI Assistant", version="1.0.0", lifespan=_lifespan)
     app.include_router(health.router)
     app.include_router(query.router)
     app.include_router(knowledge_bases.router)

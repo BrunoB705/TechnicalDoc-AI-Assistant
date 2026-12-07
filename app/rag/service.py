@@ -125,6 +125,7 @@ class RAGService:
         conversation_service: ConversationService | None = None,
         tool_registry: ToolRegistry | None = None,
         llm_resolver: Callable[[str], BaseChatModel] | None = None,
+        mcp_manager: Any | None = None,
     ):
         self.vs = vectorstore
         self.llm = llm
@@ -133,6 +134,7 @@ class RAGService:
         self.conversation_service = conversation_service or ConversationService(settings)
         self.tool_registry = tool_registry or get_default_registry()
         self._llm_resolver = llm_resolver
+        self.mcp_manager = mcp_manager
 
     def validate_vision_profile(self, llm_profile: str | None) -> None:
         """Valida que el perfil de LLM resuelto soporte análisis de imágenes."""

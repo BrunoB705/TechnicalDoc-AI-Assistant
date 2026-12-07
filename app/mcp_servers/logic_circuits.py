@@ -443,7 +443,7 @@ def build_circuit_from_expression(
     b64 = base64.b64encode(png).decode("ascii")
     return [
         TextContent(type="text", text=summary),
-        ImageContent(type="image", data=b64, mimeType="image/png"),
+        ImageContent(type="image", data=b64, mime_type="image/png"),
     ]
 
 
@@ -465,7 +465,7 @@ def build_circuit_from_netlist(
     b64 = base64.b64encode(png).decode("ascii")
     return [
         TextContent(type="text", text=summary),
-        ImageContent(type="image", data=b64, mimeType="image/png"),
+        ImageContent(type="image", data=b64, mime_type="image/png"),
     ]
 
 
