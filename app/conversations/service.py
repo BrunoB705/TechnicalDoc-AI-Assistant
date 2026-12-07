@@ -3,8 +3,14 @@ import re
 import sqlite3
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 from app.config import Settings
+from app.conversations.images import (
+    EXT_TO_MIME,
+    delete_conversation_images,
+    resolve_chat_image_path,
+)
 from app.conversations.models import (
     ConversationDetail,
     ConversationSummary,
@@ -61,6 +67,7 @@ class ConversationService:
                     knowledge_base_id TEXT NOT NULL DEFAULT 'general',
                     pedagogical_mode TEXT DEFAULT NULL,
                     strict_mode INTEGER DEFAULT NULL,
+                    attachments_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
                 );
@@ -74,6 +81,10 @@ class ConversationService:
                 conn.execute("ALTER TABLE messages ADD COLUMN pedagogical_mode TEXT DEFAULT NULL")
             if "strict_mode" not in columns:
                 conn.execute("ALTER TABLE messages ADD COLUMN strict_mode INTEGER DEFAULT NULL")
+            if "attachments_json" not in columns:
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
+                )
             conn.commit()
 
     def _check_writable(self) -> None:
@@ -154,7 +165,7 @@ class ConversationService:
                 """
                 SELECT id, conversation_id, role, content, grounded, reason, message,
                        sources_json, retrieved_json, knowledge_base_id,
-                       pedagogical_mode, strict_mode, created_at
+                       pedagogical_mode, strict_mode, attachments_json, created_at
                 FROM messages
                 WHERE conversation_id = ?
                 ORDER BY id ASC
@@ -176,6 +187,7 @@ class ConversationService:
                 knowledge_base_id=m["knowledge_base_id"],
                 pedagogical_mode=m["pedagogical_mode"],
                 strict_mode=bool(m["strict_mode"]) if m["strict_mode"] is not None else None,
+                attachments=json.loads(m["attachments_json"]) if m["attachments_json"] else [],
                 created_at=m["created_at"],
             )
             for m in msg_rows
@@ -238,6 +250,19 @@ class ConversationService:
                 raise ConversationNotFoundError(f"No existe la conversación '{conversation_id}'.")
             conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
             conn.commit()
+        delete_conversation_images(self._settings.chat_images_dir, conversation_id)
+
+    def get_image_file(self, conversation_id: str, image_id: str) -> tuple[Path, str]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM conversations WHERE id = ?",
+                (conversation_id,),
+            ).fetchone()
+            if not row:
+                raise ConversationNotFoundError(f"No existe la conversación '{conversation_id}'.")
+        path = resolve_chat_image_path(self._settings.chat_images_dir, conversation_id, image_id)
+        ext = path.suffix.lstrip(".").lower()
+        return path, EXT_TO_MIME.get(ext, "application/octet-stream")
 
     def record_turn(
         self,
@@ -252,6 +277,7 @@ class ConversationService:
         kb_id: str = "general",
         pedagogical_mode: str | None = None,
         strict_mode: bool | None = None,
+        attachments: list[dict] | None = None,
     ) -> None:
         if self._settings.read_only_mode:
             return
@@ -278,8 +304,8 @@ class ConversationService:
                 INSERT INTO messages (
                     conversation_id, role, content, grounded, reason, message,
                     sources_json, retrieved_json, knowledge_base_id,
-                    pedagogical_mode, strict_mode, created_at
-                ) VALUES (?, 'user', ?, 1, NULL, NULL, '[]', '[]', ?, ?, ?, ?)
+                    pedagogical_mode, strict_mode, attachments_json, created_at
+                ) VALUES (?, 'user', ?, 1, NULL, NULL, '[]', '[]', ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -287,6 +313,7 @@ class ConversationService:
                     kb_id,
                     pedagogical_mode,
                     1 if strict_mode is True else (0 if strict_mode is False else None),
+                    json.dumps(attachments or [], ensure_ascii=False),
                     now,
                 ),
             )
@@ -300,8 +327,8 @@ class ConversationService:
                 INSERT INTO messages (
                     conversation_id, role, content, grounded, reason, message,
                     sources_json, retrieved_json, knowledge_base_id,
-                    pedagogical_mode, strict_mode, created_at
-                ) VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    pedagogical_mode, strict_mode, attachments_json, created_at
+                ) VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)
                 """,
                 (
                     conversation_id,
@@ -324,6 +351,8 @@ class ConversationService:
                 auto_title = re.sub(r"\s+", " ", question).strip()[:60]
                 if auto_title:
                     new_title = auto_title
+                elif attachments:
+                    new_title = "Consulta con imagen"
 
             conn.execute(
                 """
@@ -367,8 +396,8 @@ class ConversationService:
 
             msg_rows = conn.execute(
                 f"""
-                SELECT role, content FROM (
-                    SELECT id, role, content
+                SELECT role, content, attachments_json FROM (
+                    SELECT id, role, content, attachments_json
                     FROM messages
                     {where_clause}
                     ORDER BY id DESC
@@ -379,4 +408,21 @@ class ConversationService:
                 params,
             ).fetchall()
 
-        return [(r["role"], r["content"]) for r in msg_rows]
+        history: list[tuple[str, str]] = []
+        for r in msg_rows:
+            content = r["content"] or ""
+            if r["role"] == "user" and r["attachments_json"]:
+                try:
+                    attachments = json.loads(r["attachments_json"])
+                except ValueError:
+                    attachments = []
+                descs = [
+                    str(a.get("description", "")).strip()[:500]
+                    for a in attachments
+                    if isinstance(a, dict) and str(a.get("description", "")).strip()
+                ]
+                if descs:
+                    prefix = "\n".join(f"[Imagen adjunta: {d}]" for d in descs)
+                    content = f"{prefix}\n{content}".strip()
+            history.append((r["role"], content))
+        return history

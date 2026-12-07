@@ -1,6 +1,7 @@
 from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, Response
+from fastapi.responses import FileResponse
 
 from app.api.schemas import (
     ConversationDetailResponse,
@@ -82,3 +83,20 @@ def delete_conversation(
 ) -> Response:
     service.delete_conversation(conversation_id)
     return Response(status_code=204)
+
+
+@router.get(
+    "/{conversation_id}/images/{image_id}",
+    responses={404: _ERRORS[404]},
+)
+def get_conversation_image(
+    conversation_id: str,
+    image_id: str,
+    service: ConversationService = Depends(get_conversation_service),
+) -> FileResponse:
+    path, media_type = service.get_image_file(conversation_id, image_id)
+    return FileResponse(
+        path,
+        media_type=media_type,
+        headers={"Cache-Control": "private, max-age=86400"},
+    )

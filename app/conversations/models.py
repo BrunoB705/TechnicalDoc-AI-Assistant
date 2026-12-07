@@ -15,6 +15,7 @@ class MessageRecord:
     knowledge_base_id: str = "general"
     pedagogical_mode: str | None = None
     strict_mode: bool | None = None
+    attachments: list[dict] = field(default_factory=list)
     created_at: str = ""
 
 

@@ -105,6 +105,14 @@ class UpdateConversationRequest(BaseModel):
         return clean
 
 
+class MessageAttachment(BaseModel):
+    id: str
+    mime_type: str
+    filename: str
+    url: str
+    description: str = ""
+
+
 class MessageResponse(BaseModel):
     id: int
     conversation_id: str
@@ -118,6 +126,7 @@ class MessageResponse(BaseModel):
     knowledge_base_id: str = "general"
     pedagogical_mode: str | None = None
     strict_mode: bool | None = None
+    attachments: list[MessageAttachment] = []
     created_at: str
 
 
