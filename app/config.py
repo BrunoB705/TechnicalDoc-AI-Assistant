@@ -27,8 +27,10 @@ class Settings(BaseSettings):
     collection_name: str = "techdocs"
     docs_dir: Path = Path("data/docs")
     catalog_path: Path = Path("data/catalog.sqlite3")
+    chat_images_dir: Path = Path("data/chat_images")
     default_kb_id: str = "general"
     max_upload_mb: int = 20
+    max_chat_image_mb: int = 4
     read_only_mode: bool = False
     rate_limit_per_minute: int = 60
     conversation_window_exchanges: int = 6

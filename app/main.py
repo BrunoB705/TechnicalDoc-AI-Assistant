@@ -12,13 +12,17 @@ from app.exceptions import (
     DuplicateDocumentError,
     DuplicateKnowledgeBaseError,
     EmptyIndexError,
+    ImageNotFoundError,
+    ImageTooLargeError,
     InvalidConversationError,
     InvalidDocumentError,
+    InvalidImageError,
     InvalidKnowledgeBaseError,
     KnowledgeBaseNotFoundError,
     LLMUnavailableError,
     RateLimitExceededError,
     ReadOnlyModeError,
+    VisionNotSupportedError,
 )
 
 
@@ -59,6 +63,10 @@ def create_app() -> FastAPI:
     _register(InvalidConversationError, 422, "invalid_conversation")
     _register(ReadOnlyModeError, 403, "read_only_mode")
     _register(RateLimitExceededError, 429, "rate_limit_exceeded")
+    _register(InvalidImageError, 422, "invalid_image")
+    _register(ImageTooLargeError, 413, "image_too_large")
+    _register(VisionNotSupportedError, 422, "vision_not_supported")
+    _register(ImageNotFoundError, 404, "image_not_found")
 
     return app
 

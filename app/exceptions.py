@@ -52,3 +52,19 @@ class ReadOnlyModeError(RAGError):
 
 class RateLimitExceededError(RAGError):
     """Se superó el límite de consultas por minuto permitido."""
+
+
+class InvalidImageError(RAGError):
+    """La imagen adjuntada no es válida (MIME, firma o base64)."""
+
+
+class ImageTooLargeError(RAGError):
+    """La imagen adjuntada supera el tamaño máximo permitido."""
+
+
+class VisionNotSupportedError(RAGError):
+    """El perfil de LLM seleccionado no admite imágenes adjuntas."""
+
+
+class ImageNotFoundError(RAGError):
+    """La imagen solicitada no existe."""
