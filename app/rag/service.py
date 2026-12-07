@@ -986,7 +986,7 @@ class RAGService:
 
         search_query = self._condense_question(history, query_for_search, llm=active_llm)
         step_back_query = None
-        if self.settings.enable_step_back:
+        if self.settings.enable_step_back and image is None:
             step_back_query = self._step_back_question(search_query, llm=active_llm)
 
         hits, retrieved, retrieval_ms = self._retrieve(
@@ -1276,6 +1276,7 @@ class RAGService:
             )
             image_description = ""
             if image is not None:
+                yield {"event": "status", "data": {"message": "Analizando imagen..."}}
                 image_description = await self._aextract_image_description(
                     image, effective_question, llm=active_llm
                 )
@@ -1286,6 +1287,7 @@ class RAGService:
                 else effective_question
             )
             if is_empty_kb and image is not None:
+                yield {"event": "status", "data": {"message": "Generando explicación visual..."}}
                 verification_hint, tool_data = self._detect_and_run_tools(query_for_search)
                 async for item in self._stream_visual_direct(
                     effective_question=effective_question,
@@ -1307,6 +1309,8 @@ class RAGService:
                     yield item
                 return
 
+            if image is not None:
+                yield {"event": "status", "data": {"message": "Buscando en apuntes..."}}
             search_query = await self._acondense_question(
                 history, query_for_search, llm=active_llm
             )
@@ -1316,7 +1320,7 @@ class RAGService:
             return
 
         step_back_query = None
-        if self.settings.enable_step_back:
+        if self.settings.enable_step_back and image is None:
             step_back_query = await self._astep_back_question(search_query, llm=active_llm)
 
         hits, retrieved, retrieval_ms = self._retrieve(

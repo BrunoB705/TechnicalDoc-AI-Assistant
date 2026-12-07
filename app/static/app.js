@@ -729,7 +729,11 @@ async function ask(question, topK, imageAttachment = null) {
     }
 
     await readSSE(resp, (event, data) => {
-      if (event === "retrieved") {
+      if (event === "status") {
+        if (!answer) {
+          textEl.textContent = data.message || "Procesando...";
+        }
+      } else if (event === "retrieved") {
         retrieved = data.retrieved || [];
         textEl.textContent = "Generando respuesta...";
       } else if (event === "token") {
