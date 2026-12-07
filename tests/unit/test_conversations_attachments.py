@@ -68,3 +68,27 @@ def test_get_image_endpoint_serves_image_and_blocks_cross_conversation(settings,
     r_del = client.delete(f"/conversations/{c1.id}")
     assert r_del.status_code == 204
     assert not path.exists()
+
+
+def test_record_turn_persists_assistant_attachments(settings):
+    svc = ConversationService(settings)
+    conv = svc.create_conversation(kb_id="general")
+    bot_att = {
+        "id": "b" * 32,
+        "mime_type": "image/png",
+        "filename": "circuito.png",
+        "url": f"/conversations/{conv.id}/images/{'b' * 32}",
+        "description": "Circuito AND",
+    }
+    svc.record_turn(
+        conv.id,
+        question="Dibujame una AND",
+        answer="Acá tenés el circuito.",
+        grounded=True,
+        kb_id="general",
+        assistant_attachments=[bot_att],
+    )
+    detail = svc.get_conversation(conv.id)
+    assert detail.messages[0].attachments == []
+    assert detail.messages[1].role == "assistant"
+    assert detail.messages[1].attachments == [bot_att]

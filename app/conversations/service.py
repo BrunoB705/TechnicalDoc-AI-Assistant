@@ -278,6 +278,7 @@ class ConversationService:
         pedagogical_mode: str | None = None,
         strict_mode: bool | None = None,
         attachments: list[dict] | None = None,
+        assistant_attachments: list[dict] | None = None,
     ) -> None:
         if self._settings.read_only_mode:
             return
@@ -328,7 +329,7 @@ class ConversationService:
                     conversation_id, role, content, grounded, reason, message,
                     sources_json, retrieved_json, knowledge_base_id,
                     pedagogical_mode, strict_mode, attachments_json, created_at
-                ) VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)
+                ) VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -341,6 +342,7 @@ class ConversationService:
                     kb_id,
                     pedagogical_mode,
                     1 if strict_mode is True else (0 if strict_mode is False else None),
+                    json.dumps(assistant_attachments or [], ensure_ascii=False),
                     now,
                 ),
             )

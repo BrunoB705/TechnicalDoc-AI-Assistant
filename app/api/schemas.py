@@ -48,6 +48,14 @@ class Source(BaseModel):
     knowledge_base_id: str = "general"
 
 
+class MessageAttachment(BaseModel):
+    id: str
+    mime_type: str
+    filename: str
+    url: str
+    description: str = ""
+
+
 class QueryResponse(BaseModel):
     answer: str | None
     grounded: bool
@@ -61,6 +69,7 @@ class QueryResponse(BaseModel):
     pedagogical_mode: str | None = None
     strict_mode: bool | None = None
     verification_data: dict[str, Any] | None = None
+    attachments: list[MessageAttachment] = []
 
 
 class ErrorResponse(BaseModel):
@@ -119,14 +128,6 @@ class UpdateConversationRequest(BaseModel):
         if not clean:
             raise ValueError("El título de la conversación no puede estar vacío.")
         return clean
-
-
-class MessageAttachment(BaseModel):
-    id: str
-    mime_type: str
-    filename: str
-    url: str
-    description: str = ""
 
 
 class MessageResponse(BaseModel):
