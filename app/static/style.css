@@ -577,17 +577,6 @@ button.danger:hover:not(:disabled) { background: var(--err-soft); }
   align-self: stretch;
   gap: 6px;
 }
-.ask-submit-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.pdf-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-}
 .icon-btn {
   background: var(--bg);
   color: var(--text-secondary);

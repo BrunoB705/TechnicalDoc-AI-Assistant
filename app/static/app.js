@@ -5,7 +5,7 @@ const messagesEl = $("messages");
 const form = $("ask-form");
 const questionEl = $("question");
 const askBtn = $("ask-btn");
-const generatePdfBtn = $("generate-pdf-btn");
+const pdfModeChip = $("pdf-mode-chip");
 const downloadBtn = $("download-btn");
 const kbSelect = $("kb-select");
 
@@ -20,6 +20,7 @@ let latestAnswer = "";
 let latestQuestion = "";
 let selectedPedagogicalMode = "auto";
 let isStrictMode = false;
+let isPdfMode = false;
 let selectedLlmProfile = "local";
 let llmProfileInitialized = false;
 let pendingImage = null;
@@ -839,7 +840,7 @@ async function ask(question, topK, imageAttachment = null, options = {}) {
   scrollDown();
 }
 
-async function submitQuestion({ generatePdf = false } = {}) {
+async function submitQuestion() {
   const question = questionEl.value.trim();
   const imageToSend = pendingImage;
   if (question.length < 3 && !imageToSend) return;
@@ -847,7 +848,6 @@ async function submitQuestion({ generatePdf = false } = {}) {
   questionEl.value = "";
   clearPendingImage();
   askBtn.disabled = true;
-  if (generatePdfBtn) generatePdfBtn.disabled = true;
   if (downloadBtn) downloadBtn.disabled = true;
   const localAttachments = imageToSend
     ? [{ url: imageToSend.previewUrl, filename: imageToSend.filename }]
@@ -857,20 +857,21 @@ async function submitQuestion({ generatePdf = false } = {}) {
     role: "user",
     content: question || "[Imagen adjunta]",
   });
-  await ask(question, Number.isInteger(k) ? k : null, imageToSend, { generatePdf });
+  await ask(question, Number.isInteger(k) ? k : null, imageToSend, { generatePdf: isPdfMode });
   askBtn.disabled = false;
-  if (generatePdfBtn) generatePdfBtn.disabled = false;
   if (downloadBtn) downloadBtn.disabled = currentConversationMessages.length === 0;
   questionEl.focus();
 }
 
 form.addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  await submitQuestion({ generatePdf: false });
+  await submitQuestion();
 });
 
-generatePdfBtn?.addEventListener("click", async () => {
-  await submitQuestion({ generatePdf: true });
+pdfModeChip?.addEventListener("click", () => {
+  isPdfMode = !isPdfMode;
+  pdfModeChip.classList.toggle("active", isPdfMode);
+  pdfModeChip.setAttribute("aria-pressed", String(isPdfMode));
 });
 
 downloadBtn?.addEventListener("click", () => {
