@@ -735,12 +735,12 @@ button.danger:hover:not(:disabled) { background: var(--err-soft); }
   text-decoration: none;
   border: 1px solid var(--border-strong);
   color: var(--text);
-  background: var(--surface);
+  background: var(--panel);
 }
 .pdf-attachment-link.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #ffffff;
+  color: var(--accent-ink, #ffffff);
 }
 
 /* Upload & Retrain Progress */
