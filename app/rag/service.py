@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import logging
@@ -6,6 +7,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,12 +18,24 @@ from langchain_core.documents import Document
 from langchain_core.language_models import BaseChatModel
 
 from app.config import Settings
-from app.conversations.images import ValidatedImage, save_chat_image, validate_and_decode_image
+from app.conversations.files import sanitize_pdf_filename, save_chat_pdf
+from app.conversations.images import (
+    ValidatedImage,
+    resolve_chat_image_path,
+    save_chat_image,
+    validate_and_decode_image,
+)
 from app.conversations.service import ConversationService
+from app.documents.pdf_generator import (
+    PDFGenerator,
+    extract_document_title,
+    strip_citation_markers,
+)
 from app.exceptions import (
     EmptyIndexError,
     InvalidConversationError,
     LLMUnavailableError,
+    ReadOnlyModeError,
     VisionNotSupportedError,
 )
 from app.knowledge_bases.service import KnowledgeBaseService
@@ -37,9 +51,11 @@ from app.rag.prompts import (
     build_mcp_direct_messages,
     build_mcp_router_messages,
     build_multimodal_rag_messages,
+    build_pdf_document_messages,
     build_professor_prompt,
     build_vision_extract_messages,
     build_visual_direct_messages,
+    detect_pdf_intent,
     format_history,
 )
 from app.rag.tools.registry import ToolRegistry, get_default_registry
@@ -131,6 +147,7 @@ class RAGService:
         tool_registry: ToolRegistry | None = None,
         llm_resolver: Callable[[str], BaseChatModel] | None = None,
         mcp_manager: Any | None = None,
+        pdf_generator: PDFGenerator | None = None,
     ):
         self.vs = vectorstore
         self.llm = llm
@@ -140,6 +157,7 @@ class RAGService:
         self.tool_registry = tool_registry or get_default_registry()
         self._llm_resolver = llm_resolver
         self.mcp_manager = mcp_manager
+        self.pdf_generator = pdf_generator or PDFGenerator()
 
     def validate_vision_profile(self, llm_profile: str | None) -> None:
         """Valida que el perfil de LLM resuelto soporte análisis de imágenes."""
@@ -176,7 +194,7 @@ class RAGService:
     def _extract_image_description(
         self, image: ValidatedImage, question: str, llm: BaseChatModel | None = None
     ) -> str:
-        active_llm = llm or self.llm
+        active_llm = self._with_max_tokens(llm or self.llm, 512)
         msgs = build_vision_extract_messages(image.data_uri, question)
         try:
             msg = active_llm.invoke(msgs)
@@ -188,7 +206,7 @@ class RAGService:
     async def _aextract_image_description(
         self, image: ValidatedImage, question: str, llm: BaseChatModel | None = None
     ) -> str:
-        active_llm = llm or self.llm
+        active_llm = self._with_max_tokens(llm or self.llm, 512)
         msgs = build_vision_extract_messages(image.data_uri, question)
         try:
             msg = await active_llm.ainvoke(msgs)
@@ -267,15 +285,26 @@ class RAGService:
                 pass
         return llm.bind(extra_headers=headers)  # type: ignore[return-value]
 
+    @staticmethod
+    def _with_max_tokens(llm: BaseChatModel, max_tokens: int) -> BaseChatModel:
+        """Limita tokens de salida en llamadas auxiliares cuando el cliente lo soporta."""
+        if getattr(llm, "_llm_type", None) == "openai-chat" and hasattr(llm, "bind"):
+            try:
+                return llm.bind(max_tokens=max_tokens)  # type: ignore[return-value]
+            except Exception:
+                return llm
+        return llm
+
     def _condense_question(
         self, history: list[tuple[str, str]], question: str, llm: BaseChatModel | None = None
     ) -> str:
         if not history:
             return question
-        active_llm = llm or self.llm
+        active_llm = self._with_max_tokens(llm or self.llm, 192)
+        compact_history = format_history(history, max_messages=4, max_chars_per_message=500)
         try:
             msg = (CONDENSE_PROMPT | active_llm).invoke(
-                {"history": format_history(history), "question": question}
+                {"history": compact_history, "question": question}
             )
         except _LLM_CONNECTION_ERRORS as exc:
             logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
@@ -287,10 +316,11 @@ class RAGService:
     ) -> str:
         if not history:
             return question
-        active_llm = llm or self.llm
+        active_llm = self._with_max_tokens(llm or self.llm, 192)
+        compact_history = format_history(history, max_messages=4, max_chars_per_message=500)
         try:
             msg = await (CONDENSE_PROMPT | active_llm).ainvoke(
-                {"history": format_history(history), "question": question}
+                {"history": compact_history, "question": question}
             )
         except _LLM_CONNECTION_ERRORS as exc:
             logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
@@ -298,7 +328,7 @@ class RAGService:
         return str(msg.content).strip() or question
 
     def _step_back_question(self, question: str, llm: BaseChatModel | None = None) -> str:
-        active_llm = llm or self.llm
+        active_llm = self._with_max_tokens(llm or self.llm, 192)
         try:
             msg = (STEP_BACK_PROMPT | active_llm).invoke({"question": question})
             text = str(msg.content).strip()
@@ -307,10 +337,8 @@ class RAGService:
             logger.warning(json.dumps({"event": "step_back_error", "error": type(exc).__name__}))
             return question
 
-    async def _astep_back_question(
-        self, question: str, llm: BaseChatModel | None = None
-    ) -> str:
-        active_llm = llm or self.llm
+    async def _astep_back_question(self, question: str, llm: BaseChatModel | None = None) -> str:
+        active_llm = self._with_max_tokens(llm or self.llm, 192)
         try:
             msg = await (STEP_BACK_PROMPT | active_llm).ainvoke({"question": question})
             text = str(msg.content).strip()
@@ -647,12 +675,17 @@ class RAGService:
         assert self.mcp_manager is not None
         tools = self.mcp_manager.list_tools()
         valid_names = {t.name for t in tools}
+        router_llm = self._with_max_tokens(llm, 384)
 
         def _plan(err_msg: str | None = None) -> tuple[str | None, dict[str, Any]] | None:
             msgs = build_mcp_router_messages(
                 question, tools, error_feedback=err_msg, history=history
             )
-            raw = llm.invoke(msgs)
+            try:
+                raw = router_llm.invoke(msgs)
+            except _LLM_CONNECTION_ERRORS as exc:
+                logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
+                raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
             return self._parse_mcp_call(str(raw.content))
 
         parsed = _plan()
@@ -680,12 +713,17 @@ class RAGService:
         assert self.mcp_manager is not None
         tools = self.mcp_manager.list_tools()
         valid_names = {t.name for t in tools}
+        router_llm = self._with_max_tokens(llm, 384)
 
         async def _plan(err_msg: str | None = None) -> tuple[str | None, dict[str, Any]] | None:
             msgs = build_mcp_router_messages(
                 question, tools, error_feedback=err_msg, history=history
             )
-            raw = await llm.ainvoke(msgs)
+            try:
+                raw = await router_llm.ainvoke(msgs)
+            except _LLM_CONNECTION_ERRORS as exc:
+                logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
+                raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
             return self._parse_mcp_call(str(raw.content))
 
         parsed = await _plan()
@@ -731,6 +769,33 @@ class RAGService:
             raise EmptyIndexError("No hay documentos indexados. Ejecutá la ingesta primero.")
         return kb_id, kb_id, False
 
+    @staticmethod
+    def _fuse_raw_results(
+        found: list[tuple[Document, float]],
+        extra_found: list[tuple[Document, float]],
+        k: int,
+    ) -> list[tuple[Document, float]]:
+        by_id: dict[str, tuple[Document, float]] = {}
+        for doc, score in found + extra_found:
+            doc_key = doc.metadata.get("chunk_id") or doc.page_content
+            if doc_key not in by_id or score > by_id[doc_key][1]:
+                by_id[doc_key] = (doc, score)
+        return sorted(by_id.values(), key=lambda x: x[1], reverse=True)[:k]
+
+    def _search_raw(self, question: str, k: int, kb_id: str) -> list[tuple[Document, float]]:
+        if self.vs._collection.count() == 0:
+            raise EmptyIndexError("No hay documentos indexados. Ejecutá la ingesta primero.")
+        return self.vs.similarity_search_with_relevance_scores(
+            question, k=k, filter={"knowledge_base_id": kb_id}
+        )
+
+    def _filter_hits(
+        self, found: list[tuple[Document, float]], retrieval_ms: int
+    ) -> tuple[list[tuple[Document, float]], list[SourceHit], int]:
+        hits = [(d, s) for d, s in found if s >= self.settings.min_relevance]
+        retrieved = [_to_hit(i, d, s) for i, (d, s) in enumerate(hits, start=1)]
+        return hits, retrieved, retrieval_ms
+
     def _retrieve(
         self,
         question: str,
@@ -738,14 +803,9 @@ class RAGService:
         kb_id: str = "general",
         step_back_query: str | None = None,
     ) -> tuple[list[tuple[Document, float]], list[SourceHit], int]:
-        if self.vs._collection.count() == 0:
-            raise EmptyIndexError("No hay documentos indexados. Ejecutá la ingesta primero.")
-
         k = top_k or self.settings.top_k
         t0 = time.perf_counter()
-        found = self.vs.similarity_search_with_relevance_scores(
-            question, k=k, filter={"knowledge_base_id": kb_id}
-        )
+        found = self._search_raw(question, k, kb_id)
 
         if (
             step_back_query
@@ -755,18 +815,91 @@ class RAGService:
             sb_found = self.vs.similarity_search_with_relevance_scores(
                 step_back_query, k=k, filter={"knowledge_base_id": kb_id}
             )
-            by_id: dict[str, tuple[Document, float]] = {}
-            for doc, score in found + sb_found:
-                doc_key = doc.metadata.get("chunk_id") or doc.page_content
-                if doc_key not in by_id or score > by_id[doc_key][1]:
-                    by_id[doc_key] = (doc, score)
-            found = sorted(by_id.values(), key=lambda x: x[1], reverse=True)[:k]
+            found = self._fuse_raw_results(found, sb_found, k)
 
         retrieval_ms = int((time.perf_counter() - t0) * 1000)
+        return self._filter_hits(found, retrieval_ms)
 
-        hits = [(d, s) for d, s in found if s >= self.settings.min_relevance]
-        retrieved = [_to_hit(i, d, s) for i, (d, s) in enumerate(hits, start=1)]
-        return hits, retrieved, retrieval_ms
+    def _retrieve_with_step_back(
+        self,
+        search_query: str,
+        top_k: int | None,
+        kb_id: str,
+        llm: BaseChatModel,
+        allow_step_back: bool,
+    ) -> tuple[list[tuple[Document, float]], list[SourceHit], int]:
+        if not allow_step_back:
+            return self._retrieve(search_query, top_k, kb_id=kb_id)
+
+        if self.settings.step_back_mode == "always":
+            step_back_query = self._step_back_question(search_query, llm=llm)
+            return self._retrieve(search_query, top_k, kb_id=kb_id, step_back_query=step_back_query)
+
+        # Modo fallback: evita una llamada extra al LLM y una segunda búsqueda cuando ya hay hits
+        k = top_k or self.settings.top_k
+        t0 = time.perf_counter()
+        found = self._search_raw(search_query, k, kb_id)
+        search_secs = time.perf_counter() - t0
+        hits, retrieved, retrieval_ms = self._filter_hits(found, int(search_secs * 1000))
+        if hits:
+            return hits, retrieved, retrieval_ms
+
+        step_back_query = self._step_back_question(search_query, llm=llm)
+        if (
+            step_back_query
+            and step_back_query.strip()
+            and step_back_query.strip().lower() != search_query.strip().lower()
+        ):
+            t_sb = time.perf_counter()
+            sb_found = self.vs.similarity_search_with_relevance_scores(
+                step_back_query, k=k, filter={"knowledge_base_id": kb_id}
+            )
+            search_secs += time.perf_counter() - t_sb
+            found = self._fuse_raw_results(found, sb_found, k)
+        return self._filter_hits(found, int(search_secs * 1000))
+
+    async def _aretrieve_with_step_back(
+        self,
+        search_query: str,
+        top_k: int | None,
+        kb_id: str,
+        llm: BaseChatModel,
+        allow_step_back: bool,
+    ) -> tuple[list[tuple[Document, float]], list[SourceHit], int]:
+        if not allow_step_back:
+            return await asyncio.to_thread(self._retrieve, search_query, top_k, kb_id)
+
+        if self.settings.step_back_mode == "always":
+            step_back_query = await self._astep_back_question(search_query, llm=llm)
+            return await asyncio.to_thread(
+                self._retrieve, search_query, top_k, kb_id, step_back_query
+            )
+
+        # Modo fallback asíncrono y no bloqueante
+        k = top_k or self.settings.top_k
+        t0 = time.perf_counter()
+        found = await asyncio.to_thread(self._search_raw, search_query, k, kb_id)
+        search_secs = time.perf_counter() - t0
+        hits, retrieved, retrieval_ms = self._filter_hits(found, int(search_secs * 1000))
+        if hits:
+            return hits, retrieved, retrieval_ms
+
+        step_back_query = await self._astep_back_question(search_query, llm=llm)
+        if (
+            step_back_query
+            and step_back_query.strip()
+            and step_back_query.strip().lower() != search_query.strip().lower()
+        ):
+            t_sb = time.perf_counter()
+            sb_found = await asyncio.to_thread(
+                self.vs.similarity_search_with_relevance_scores,
+                step_back_query,
+                k=k,
+                filter={"knowledge_base_id": kb_id},
+            )
+            search_secs += time.perf_counter() - t_sb
+            found = self._fuse_raw_results(found, sb_found, k)
+        return self._filter_hits(found, int(search_secs * 1000))
 
     def _postprocess_generation(
         self,
@@ -1074,6 +1207,98 @@ class RAGService:
             tool_data=tool_data,
         )
 
+    def _attachments_to_embedded_images(
+        self, conversation_id: str | None, attachments: list[dict]
+    ) -> list[dict]:
+        embedded: list[dict] = []
+        for att in attachments:
+            mime = att.get("mime_type", "")
+            if not mime.startswith("image/"):
+                continue
+            url = att.get("url", "")
+            data_uri = ""
+            if url.startswith("data:"):
+                data_uri = url
+            elif conversation_id and "/images/" in url:
+                image_id = url.rsplit("/", 1)[-1]
+                try:
+                    path = resolve_chat_image_path(
+                        self.settings.chat_images_dir, conversation_id, image_id
+                    )
+                    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+                    data_uri = f"data:{mime};base64,{b64}"
+                except Exception:
+                    data_uri = ""
+            if data_uri:
+                embedded.append(
+                    {"data_uri": data_uri, "description": att.get("description", "")}
+                )
+        return embedded
+
+    def _generate_pdf_markdown(
+        self,
+        question: str,
+        context: str | None,
+        history: list[tuple[str, str]] | None = None,
+        strict_mode: bool = False,
+        llm: BaseChatModel | None = None,
+    ) -> str:
+        active_llm = self._with_max_tokens(llm or self.llm, self.settings.pdf_max_output_tokens)
+        msgs = build_pdf_document_messages(
+            question, context=context, history=history, strict_mode=strict_mode
+        )
+        try:
+            msg = active_llm.invoke(msgs)
+        except _LLM_CONNECTION_ERRORS as exc:
+            logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
+            raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
+        return str(msg.content).strip()
+
+    async def _agenerate_pdf_markdown(
+        self,
+        question: str,
+        context: str | None,
+        history: list[tuple[str, str]] | None = None,
+        strict_mode: bool = False,
+        llm: BaseChatModel | None = None,
+    ) -> str:
+        active_llm = self._with_max_tokens(llm or self.llm, self.settings.pdf_max_output_tokens)
+        msgs = build_pdf_document_messages(
+            question, context=context, history=history, strict_mode=strict_mode
+        )
+        try:
+            msg = await active_llm.ainvoke(msgs)
+        except _LLM_CONNECTION_ERRORS as exc:
+            logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
+            raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
+        return str(msg.content).strip()
+
+    def _finalize_pdf_attachment(
+        self,
+        pdf_bytes: bytes,
+        title: str,
+        conversation_id: str | None,
+    ) -> tuple[str, dict]:
+        filename = sanitize_pdf_filename(title)
+        if conversation_id:
+            file_id, _ = save_chat_pdf(
+                self.settings.chat_files_dir, conversation_id, pdf_bytes, filename
+            )
+            url = f"/conversations/{conversation_id}/files/{file_id}"
+        else:
+            file_id = uuid.uuid4().hex
+            b64 = base64.b64encode(pdf_bytes).decode("ascii")
+            url = f"data:application/pdf;base64,{b64}"
+        att = {
+            "id": file_id,
+            "mime_type": "application/pdf",
+            "filename": filename,
+            "url": url,
+            "description": title,
+        }
+        confirmation = f"Listo, generé el PDF **{title}**."
+        return confirmation, att
+
     def answer(
         self,
         question: str,
@@ -1084,6 +1309,7 @@ class RAGService:
         strict_mode: bool | None = None,
         llm_profile: str | None = None,
         image: ValidatedImage | None = None,
+        generate_pdf: bool = False,
     ) -> QueryResult:
         if image is not None:
             self.validate_vision_profile(llm_profile)
@@ -1100,6 +1326,9 @@ class RAGService:
         effective_question = (
             display_question or DEFAULT_IMAGE_QUESTION if image is not None else question
         )
+        wants_pdf = detect_pdf_intent(effective_question, generate_pdf)
+        if wants_pdf and conversation_id and self.settings.read_only_mode:
+            raise ReadOnlyModeError("No se pueden generar PDFs en modo solo lectura.")
 
         resolved_kb, history = self._validate_and_resolve_conv_kb(
             conversation_id, knowledge_base_id
@@ -1110,7 +1339,9 @@ class RAGService:
             effective_question, resolved_mode, resolved_strict, is_empty_kb
         )
 
-        if is_empty_kb and (image is None or resolved_strict) and not can_mcp:
+        if is_empty_kb and (image is None or resolved_strict) and not can_mcp and not (
+            wants_pdf and not resolved_strict
+        ):
             msg = f"La base '{kb_name}' no contiene documentos cargados."
             self._log(effective_question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
             result = QueryResult(
@@ -1134,6 +1365,39 @@ class RAGService:
         mcp_text: str | None = None
         mcp_attachments: list[dict] = []
         mcp_error_note: str | None = None
+        if is_empty_kb and wants_pdf and not resolved_strict:
+            if can_mcp:
+                _, mcp_attachments, _ = self._run_mcp_step(
+                    effective_question, conversation_id, active_llm, history=history
+                )
+            raw_md = self._generate_pdf_markdown(
+                effective_question, context=None, history=history, strict_mode=False, llm=active_llm
+            )
+            clean_md = strip_citation_markers(raw_md)
+            title = extract_document_title(clean_md, fallback=display_question)
+            embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
+            pdf_bytes = self.pdf_generator.compile_markdown_to_pdf_sync(
+                clean_md, title, embedded_images=embedded
+            )
+            confirmation, pdf_att = self._finalize_pdf_attachment(pdf_bytes, title, conversation_id)
+            result = QueryResult(
+                confirmation,
+                True,
+                knowledge_base_id=kb_id,
+                conversation_id=conversation_id,
+                pedagogical_mode=resolved_mode,
+                strict_mode=resolved_strict,
+                attachments=[pdf_att],
+            )
+            self._save_turn(
+                conversation_id,
+                display_question,
+                result,
+                kb_id,
+                assistant_attachments=[pdf_att],
+            )
+            return result
+
         if can_mcp and is_empty_kb:
             mcp_text, mcp_attachments, mcp_error_note = self._run_mcp_step(
                 effective_question, conversation_id, active_llm, history=history
@@ -1220,17 +1484,17 @@ class RAGService:
             return result
 
         search_query = self._condense_question(history, query_for_search, llm=active_llm)
-        step_back_query = None
-        if self.settings.enable_step_back and image is None:
-            step_back_query = self._step_back_question(search_query, llm=active_llm)
-
-        hits, retrieved, retrieval_ms = self._retrieve(
-            search_query, top_k, kb_id=kb_id, step_back_query=step_back_query
+        hits, retrieved, retrieval_ms = self._retrieve_with_step_back(
+            search_query,
+            top_k,
+            kb_id=kb_id,
+            llm=active_llm,
+            allow_step_back=self.settings.enable_step_back and image is None,
         )
         if not hits:
             if can_mcp and not resolved_strict:
                 mcp_text, mcp_attachments, mcp_error_note = self._run_mcp_step(
-                    effective_question, conversation_id, active_llm
+                    effective_question, conversation_id, active_llm, history=history
                 )
                 if mcp_text or mcp_error_note:
                     combined_out = mcp_text or mcp_error_note or ""
@@ -1286,6 +1550,46 @@ class RAGService:
                 )
                 return result
 
+            if wants_pdf and not resolved_strict:
+                if can_mcp:
+                    _, mcp_attachments, _ = self._run_mcp_step(
+                        effective_question, conversation_id, active_llm, history=history
+                    )
+                raw_md = self._generate_pdf_markdown(
+                    effective_question,
+                    context=None,
+                    history=history,
+                    strict_mode=False,
+                    llm=active_llm,
+                )
+                clean_md = strip_citation_markers(raw_md)
+                title = extract_document_title(clean_md, fallback=display_question)
+                embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
+                pdf_bytes = self.pdf_generator.compile_markdown_to_pdf_sync(
+                    clean_md, title, embedded_images=embedded
+                )
+                confirmation, pdf_att = self._finalize_pdf_attachment(
+                    pdf_bytes, title, conversation_id
+                )
+                result = QueryResult(
+                    confirmation,
+                    True,
+                    knowledge_base_id=kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                    attachments=[pdf_att],
+                )
+                self._save_turn(
+                    conversation_id,
+                    display_question,
+                    result,
+                    kb_id,
+                    attachments=attachments,
+                    assistant_attachments=[pdf_att],
+                )
+                return result
+
             msg = (
                 f"No se encontró evidencia suficiente en la base '{kb_name}'."
                 if self.kb_service is not None
@@ -1334,6 +1638,67 @@ class RAGService:
         context = format_context(hits)
         image_data_uri = image.data_uri if image is not None else None
         t1 = time.perf_counter()
+        if wants_pdf:
+            raw_md = self._generate_pdf_markdown(
+                effective_question,
+                context=context,
+                history=history,
+                strict_mode=resolved_strict,
+                llm=active_llm,
+            )
+            if resolved_strict:
+                verified = self._finalize_generation(
+                    raw_md,
+                    context,
+                    effective_question,
+                    retrieved,
+                    hits,
+                    retrieval_ms,
+                    t1,
+                    kb_id,
+                    history=history,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                    verification_hint=verification_hint,
+                    tool_data=tool_data,
+                    llm=active_llm,
+                    image_data_uri=image_data_uri,
+                )
+                if not verified.grounded:
+                    self._save_turn(
+                        conversation_id, display_question, verified, kb_id, attachments=attachments
+                    )
+                    return verified
+                raw_md = verified.answer or raw_md
+            clean_md = strip_citation_markers(raw_md)
+            title = extract_document_title(clean_md, fallback=display_question)
+            embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
+            pdf_bytes = self.pdf_generator.compile_markdown_to_pdf_sync(
+                clean_md, title, embedded_images=embedded
+            )
+            confirmation, pdf_att = self._finalize_pdf_attachment(
+                pdf_bytes, title, conversation_id
+            )
+            result = QueryResult(
+                confirmation,
+                True,
+                knowledge_base_id=kb_id,
+                conversation_id=conversation_id,
+                pedagogical_mode=resolved_mode,
+                strict_mode=resolved_strict,
+                attachments=[pdf_att],
+            )
+            self._save_turn(
+                conversation_id,
+                display_question,
+                result,
+                kb_id,
+                attachments=attachments,
+                assistant_attachments=[pdf_att],
+            )
+            return result
+
         text = self._generate(
             context,
             effective_question,
@@ -1583,6 +1948,8 @@ class RAGService:
         strict_mode: bool | None = None,
         llm_profile: str | None = None,
         image: ValidatedImage | None = None,
+        generate_pdf: bool = False,
+        _prevalidated: tuple[list[tuple[str, str]], str, str, bool] | None = None,
     ) -> AsyncIterator[dict]:
         """Transmite la respuesta token a token como eventos Server-Sent Events (SSE).
 
@@ -1605,16 +1972,24 @@ class RAGService:
         effective_question = (
             display_question or DEFAULT_IMAGE_QUESTION if image is not None else question
         )
+        wants_pdf = detect_pdf_intent(effective_question, generate_pdf)
+        if wants_pdf and conversation_id and self.settings.read_only_mode:
+            raise ReadOnlyModeError("No se pueden generar PDFs en modo solo lectura.")
 
-        resolved_kb, history = self._validate_and_resolve_conv_kb(
-            conversation_id, knowledge_base_id
-        )
-        kb_id, kb_name, is_empty_kb = self._resolve_kb(resolved_kb)
+        if _prevalidated is not None:
+            history, kb_id, kb_name, is_empty_kb = _prevalidated
+        else:
+            resolved_kb, history = self._validate_and_resolve_conv_kb(
+                conversation_id, knowledge_base_id
+            )
+            kb_id, kb_name, is_empty_kb = self._resolve_kb(resolved_kb)
         can_mcp = image is None and self._should_try_mcp(
             effective_question, resolved_mode, resolved_strict, is_empty_kb
         )
 
-        if is_empty_kb and (image is None or resolved_strict) and not can_mcp:
+        if is_empty_kb and (image is None or resolved_strict) and not can_mcp and not (
+            wants_pdf and not resolved_strict
+        ):
             msg = f"La base '{kb_name}' no contiene documentos cargados."
             self._log(effective_question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
             empty_res = QueryResult(
@@ -1641,212 +2016,476 @@ class RAGService:
             return
 
         mcp_attachments: list[dict] = []
+        mcp_task: asyncio.Task[tuple[str | None, list[dict], str | None]] | None = None
         try:
-            active_llm = self._bind_session_headers(
-                self._resolve_llm(llm_profile), conversation_id
-            )
-            if can_mcp and is_empty_kb:
-                yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
-                mcp_text, mcp_attachments, mcp_error_note = await self._arun_mcp_step(
-                    effective_question, conversation_id, active_llm, history=history
+            try:
+                active_llm = self._bind_session_headers(
+                    self._resolve_llm(llm_profile), conversation_id
                 )
-                if mcp_text or mcp_error_note:
-                    async for item in self._stream_mcp_direct(
+                if is_empty_kb and wants_pdf and not resolved_strict:
+                    if can_mcp:
+                        yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
+                        _, mcp_attachments, _ = await self._arun_mcp_step(
+                            effective_question, conversation_id, active_llm, history=history
+                        )
+                    yield {"event": "status", "data": {"message": "Redactando documento..."}}
+                    raw_md = await self._agenerate_pdf_markdown(
+                        effective_question,
+                        context=None,
+                        history=history,
+                        strict_mode=False,
+                        llm=active_llm,
+                    )
+                    yield {"event": "status", "data": {"message": "Compilando PDF..."}}
+                    clean_md = strip_citation_markers(raw_md)
+                    title = extract_document_title(clean_md, fallback=display_question)
+                    embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
+                    pdf_bytes = await self.pdf_generator.compile_markdown_to_pdf(
+                        clean_md, title, embedded_images=embedded
+                    )
+                    confirmation, pdf_att = self._finalize_pdf_attachment(
+                        pdf_bytes, title, conversation_id
+                    )
+                    pdf_res = QueryResult(
+                        confirmation,
+                        True,
+                        knowledge_base_id=kb_id,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                        attachments=[pdf_att],
+                    )
+                    self._save_turn(
+                        conversation_id,
+                        display_question,
+                        pdf_res,
+                        kb_id,
+                        assistant_attachments=[pdf_att],
+                    )
+                    yield self._end_event(
+                        None,
+                        answer=confirmation,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                        grounded=True,
+                        attachments=[pdf_att],
+                    )
+                    return
+
+                if can_mcp and is_empty_kb:
+                    yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
+                    mcp_text, mcp_attachments, mcp_error_note = await self._arun_mcp_step(
+                        effective_question, conversation_id, active_llm, history=history
+                    )
+                    if mcp_text or mcp_error_note:
+                        async for item in self._stream_mcp_direct(
+                            effective_question=effective_question,
+                            display_question=display_question,
+                            mcp_output=mcp_text or mcp_error_note or "",
+                            mcp_attachments=mcp_attachments,
+                            history=history,
+                            retrieved=[],
+                            kb_id=kb_id,
+                            conversation_id=conversation_id,
+                            pedagogical_mode=resolved_mode,
+                            strict_mode=resolved_strict,
+                            active_llm=active_llm,
+                        ):
+                            yield item
+                        return
+                    msg = f"La base '{kb_name}' no contiene documentos cargados."
+                    self._log(effective_question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
+                    empty_res = QueryResult(
+                        None,
+                        False,
+                        reason="empty_knowledge_base",
+                        message=msg,
+                        knowledge_base_id=kb_id,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                    )
+                    self._save_turn(conversation_id, display_question, empty_res, kb_id)
+                    yield self._end_event(
+                        "empty_knowledge_base",
+                        message=msg,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                    )
+                    return
+
+                image_description = ""
+                if image is not None:
+                    yield {"event": "status", "data": {"message": "Analizando imagen..."}}
+                    image_description = await self._aextract_image_description(
+                        image, effective_question, llm=active_llm
+                    )
+                attachments = self._prepare_attachments(conversation_id, image, image_description)
+                query_for_search = (
+                    f"{effective_question}\n{image_description}".strip()
+                    if image is not None
+                    else effective_question
+                )
+                if is_empty_kb and image is not None:
+                    yield {
+                        "event": "status",
+                        "data": {"message": "Generando explicación visual..."},
+                    }
+                    verification_hint, tool_data = self._detect_and_run_tools(query_for_search)
+                    async for item in self._stream_visual_direct(
                         effective_question=effective_question,
                         display_question=display_question,
-                        mcp_output=mcp_text or mcp_error_note or "",
-                        mcp_attachments=mcp_attachments,
+                        image=image,
                         history=history,
                         retrieved=[],
+                        hits=[],
+                        retrieval_ms=0,
                         kb_id=kb_id,
                         conversation_id=conversation_id,
                         pedagogical_mode=resolved_mode,
                         strict_mode=resolved_strict,
+                        verification_hint=verification_hint,
+                        tool_data=tool_data,
                         active_llm=active_llm,
+                        attachments=attachments,
                     ):
                         yield item
                     return
-                msg = f"La base '{kb_name}' no contiene documentos cargados."
-                self._log(effective_question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
-                empty_res = QueryResult(
+
+                if image is not None:
+                    yield {"event": "status", "data": {"message": "Buscando en apuntes..."}}
+
+                # Ejecutamos el paso MCP en paralelo con condensación + retrieval para bajar TTFT
+                if can_mcp and not resolved_strict:
+                    mcp_task = asyncio.create_task(
+                        self._arun_mcp_step(
+                            effective_question, conversation_id, active_llm, history=history
+                        )
+                    )
+
+                search_query = await self._acondense_question(
+                    history, query_for_search, llm=active_llm
+                )
+            except LLMUnavailableError as exc:
+                self._log(effective_question, 0, 0, 0, 0, "llm_unavailable", kb_id=kb_id)
+                yield {"event": "error", "data": {"error": "llm_unavailable", "detail": str(exc)}}
+                return
+
+            hits, retrieved, retrieval_ms = await self._aretrieve_with_step_back(
+                search_query,
+                top_k,
+                kb_id=kb_id,
+                llm=active_llm,
+                allow_step_back=self.settings.enable_step_back and image is None,
+            )
+            if not hits:
+                if can_mcp and not resolved_strict:
+                    try:
+                        if mcp_task is not None:
+                            if not mcp_task.done():
+                                yield {
+                                    "event": "status",
+                                    "data": {"message": "Generando circuito con MCP..."},
+                                }
+                            mcp_text, mcp_attachments, mcp_error_note = await mcp_task
+                            mcp_task = None
+                        else:
+                            yield {
+                                "event": "status",
+                                "data": {"message": "Generando circuito con MCP..."},
+                            }
+                            mcp_text, mcp_attachments, mcp_error_note = await self._arun_mcp_step(
+                                effective_question, conversation_id, active_llm, history=history
+                            )
+                    except LLMUnavailableError as exc:
+                        self._log(
+                            effective_question,
+                            retrieval_ms,
+                            0,
+                            len(retrieved),
+                            0,
+                            "llm_unavailable",
+                            kb_id=kb_id,
+                        )
+                        yield {
+                            "event": "error",
+                            "data": {"error": "llm_unavailable", "detail": str(exc)},
+                        }
+                        return
+                    if mcp_text or mcp_error_note:
+                        async for item in self._stream_mcp_direct(
+                            effective_question=effective_question,
+                            display_question=display_question,
+                            mcp_output=mcp_text or mcp_error_note or "",
+                            mcp_attachments=mcp_attachments,
+                            history=history,
+                            retrieved=retrieved,
+                            kb_id=kb_id,
+                            conversation_id=conversation_id,
+                            pedagogical_mode=resolved_mode,
+                            strict_mode=resolved_strict,
+                            active_llm=active_llm,
+                        ):
+                            yield item
+                        return
+
+                if image is not None and not resolved_strict:
+                    verification_hint, tool_data = self._detect_and_run_tools(search_query)
+                    async for item in self._stream_visual_direct(
+                        effective_question=effective_question,
+                        display_question=display_question,
+                        image=image,
+                        history=history,
+                        retrieved=retrieved,
+                        hits=hits,
+                        retrieval_ms=retrieval_ms,
+                        kb_id=kb_id,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                        verification_hint=verification_hint,
+                        tool_data=tool_data,
+                        active_llm=active_llm,
+                        attachments=attachments,
+                    ):
+                        yield item
+                    return
+
+                if wants_pdf and not resolved_strict:
+                    if can_mcp:
+                        yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
+                        _, mcp_attachments, _ = await self._arun_mcp_step(
+                            effective_question, conversation_id, active_llm, history=history
+                        )
+                    yield {"event": "status", "data": {"message": "Redactando documento..."}}
+                    raw_md = await self._agenerate_pdf_markdown(
+                        effective_question,
+                        context=None,
+                        history=history,
+                        strict_mode=False,
+                        llm=active_llm,
+                    )
+                    yield {"event": "status", "data": {"message": "Compilando PDF..."}}
+                    clean_md = strip_citation_markers(raw_md)
+                    title = extract_document_title(clean_md, fallback=display_question)
+                    embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
+                    pdf_bytes = await self.pdf_generator.compile_markdown_to_pdf(
+                        clean_md, title, embedded_images=embedded
+                    )
+                    confirmation, pdf_att = self._finalize_pdf_attachment(
+                        pdf_bytes, title, conversation_id
+                    )
+                    pdf_res = QueryResult(
+                        confirmation,
+                        True,
+                        knowledge_base_id=kb_id,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                        attachments=[pdf_att],
+                    )
+                    self._save_turn(
+                        conversation_id,
+                        display_question,
+                        pdf_res,
+                        kb_id,
+                        attachments=attachments,
+                        assistant_attachments=[pdf_att],
+                    )
+                    yield self._end_event(
+                        None,
+                        answer=confirmation,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                        grounded=True,
+                        attachments=[pdf_att],
+                    )
+                    return
+
+                msg = (
+                    f"No se encontró evidencia suficiente en la base '{kb_name}'."
+                    if self.kb_service is not None
+                    else MESSAGES["below_threshold"]
+                )
+                self._log(
+                    effective_question,
+                    retrieval_ms,
+                    0,
+                    len(retrieved),
+                    0,
+                    "below_threshold",
+                    kb_id=kb_id,
+                )
+                below_res = QueryResult(
                     None,
                     False,
-                    reason="empty_knowledge_base",
+                    reason="below_threshold",
                     message=msg,
                     knowledge_base_id=kb_id,
                     conversation_id=conversation_id,
                     pedagogical_mode=resolved_mode,
                     strict_mode=resolved_strict,
                 )
-                self._save_turn(conversation_id, display_question, empty_res, kb_id)
+                self._save_turn(
+                    conversation_id, display_question, below_res, kb_id, attachments=attachments
+                )
                 yield self._end_event(
-                    "empty_knowledge_base",
+                    "below_threshold",
                     message=msg,
                     conversation_id=conversation_id,
                     pedagogical_mode=resolved_mode,
                     strict_mode=resolved_strict,
                 )
                 return
-            image_description = ""
-            if image is not None:
-                yield {"event": "status", "data": {"message": "Analizando imagen..."}}
-                image_description = await self._aextract_image_description(
-                    image, effective_question, llm=active_llm
-                )
-            attachments = self._prepare_attachments(conversation_id, image, image_description)
-            query_for_search = (
-                f"{effective_question}\n{image_description}".strip()
-                if image is not None
-                else effective_question
+
+            # Notificar fuentes recuperadas inicialmente
+            yield {
+                "event": "retrieved",
+                "data": {
+                    "retrieved": [h.__dict__ for h in retrieved],
+                    "retrieval_ms": retrieval_ms,
+                },
+            }
+
+            verification_hint, tool_data = self._detect_and_run_tools(search_query)
+            if can_mcp:
+                try:
+                    if mcp_task is not None:
+                        if not mcp_task.done():
+                            yield {
+                                "event": "status",
+                                "data": {"message": "Generando circuito con MCP..."},
+                            }
+                        mcp_text, mcp_attachments, mcp_error_note = await mcp_task
+                        mcp_task = None
+                    else:
+                        yield {
+                            "event": "status",
+                            "data": {"message": "Generando circuito con MCP..."},
+                        }
+                        mcp_text, mcp_attachments, mcp_error_note = await self._arun_mcp_step(
+                            effective_question, conversation_id, active_llm, history=history
+                        )
+                except LLMUnavailableError as exc:
+                    self._log(
+                        effective_question,
+                        retrieval_ms,
+                        0,
+                        len(retrieved),
+                        len(hits),
+                        "llm_unavailable",
+                        kb_id=kb_id,
+                    )
+                    yield {
+                        "event": "error",
+                        "data": {"error": "llm_unavailable", "detail": str(exc)},
+                    }
+                    return
+                extra_hint = mcp_text or mcp_error_note
+                if mcp_attachments and extra_hint:
+                    extra_hint += (
+                        "\n[El diagrama gráfico ya se adjunta en pantalla vía la herramienta MCP "
+                        "(Model Context Protocol); NO interpretes 'MCP' como un componente de "
+                        "hardware, NO dibujes diagramas ASCII en texto y respondé de forma breve.]"
+                    )
+                if extra_hint:
+                    verification_hint = (
+                        f"{verification_hint}\n---\n{extra_hint}"
+                        if verification_hint
+                        else extra_hint
+                    )
+        finally:
+            if mcp_task is not None:
+                if not mcp_task.done():
+                    mcp_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await mcp_task
+                elif not mcp_task.cancelled():
+                    with suppress(Exception):
+                        mcp_task.exception()
+        context = format_context(hits)
+        if wants_pdf:
+            yield {"event": "status", "data": {"message": "Redactando documento..."}}
+            t1 = time.perf_counter()
+            raw_md = await self._agenerate_pdf_markdown(
+                effective_question,
+                context=context,
+                history=history,
+                strict_mode=resolved_strict,
+                llm=active_llm,
             )
-            if is_empty_kb and image is not None:
-                yield {"event": "status", "data": {"message": "Generando explicación visual..."}}
-                verification_hint, tool_data = self._detect_and_run_tools(query_for_search)
-                async for item in self._stream_visual_direct(
-                    effective_question=effective_question,
-                    display_question=display_question,
-                    image=image,
+            if resolved_strict:
+                verified = await self._afinalize_generation(
+                    raw_md,
+                    context,
+                    effective_question,
+                    retrieved,
+                    hits,
+                    retrieval_ms,
+                    t1,
+                    kb_id,
                     history=history,
-                    retrieved=[],
-                    hits=[],
-                    retrieval_ms=0,
-                    kb_id=kb_id,
                     conversation_id=conversation_id,
                     pedagogical_mode=resolved_mode,
                     strict_mode=resolved_strict,
                     verification_hint=verification_hint,
                     tool_data=tool_data,
-                    active_llm=active_llm,
-                    attachments=attachments,
-                ):
-                    yield item
-                return
-
-            if image is not None:
-                yield {"event": "status", "data": {"message": "Buscando en apuntes..."}}
-            search_query = await self._acondense_question(
-                history, query_for_search, llm=active_llm
-            )
-        except LLMUnavailableError as exc:
-            self._log(effective_question, 0, 0, 0, 0, "llm_unavailable", kb_id=kb_id)
-            yield {"event": "error", "data": {"error": "llm_unavailable", "detail": str(exc)}}
-            return
-
-        step_back_query = None
-        if self.settings.enable_step_back and image is None:
-            step_back_query = await self._astep_back_question(search_query, llm=active_llm)
-
-        hits, retrieved, retrieval_ms = self._retrieve(
-            search_query, top_k, kb_id=kb_id, step_back_query=step_back_query
-        )
-        if not hits:
-            if can_mcp and not resolved_strict:
-                yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
-                mcp_text, mcp_attachments, mcp_error_note = await self._arun_mcp_step(
-                    effective_question, conversation_id, active_llm, history=history
+                    llm=active_llm,
+                    image_data_uri=image.data_uri if image is not None else None,
                 )
-                if mcp_text or mcp_error_note:
-                    async for item in self._stream_mcp_direct(
-                        effective_question=effective_question,
-                        display_question=display_question,
-                        mcp_output=mcp_text or mcp_error_note or "",
-                        mcp_attachments=mcp_attachments,
-                        history=history,
-                        retrieved=retrieved,
-                        kb_id=kb_id,
+                if not verified.grounded:
+                    self._save_turn(
+                        conversation_id, display_question, verified, kb_id, attachments=attachments
+                    )
+                    yield self._end_event(
+                        verified.reason,
+                        message=verified.message,
                         conversation_id=conversation_id,
                         pedagogical_mode=resolved_mode,
                         strict_mode=resolved_strict,
-                        active_llm=active_llm,
-                    ):
-                        yield item
+                    )
                     return
-
-            if image is not None and not resolved_strict:
-                verification_hint, tool_data = self._detect_and_run_tools(search_query)
-                async for item in self._stream_visual_direct(
-                    effective_question=effective_question,
-                    display_question=display_question,
-                    image=image,
-                    history=history,
-                    retrieved=retrieved,
-                    hits=hits,
-                    retrieval_ms=retrieval_ms,
-                    kb_id=kb_id,
-                    conversation_id=conversation_id,
-                    pedagogical_mode=resolved_mode,
-                    strict_mode=resolved_strict,
-                    verification_hint=verification_hint,
-                    tool_data=tool_data,
-                    active_llm=active_llm,
-                    attachments=attachments,
-                ):
-                    yield item
-                return
-
-            msg = (
-                f"No se encontró evidencia suficiente en la base '{kb_name}'."
-                if self.kb_service is not None
-                else MESSAGES["below_threshold"]
+                raw_md = verified.answer or raw_md
+            yield {"event": "status", "data": {"message": "Compilando PDF..."}}
+            clean_md = strip_citation_markers(raw_md)
+            title = extract_document_title(clean_md, fallback=display_question)
+            embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
+            pdf_bytes = await self.pdf_generator.compile_markdown_to_pdf(
+                clean_md, title, embedded_images=embedded
             )
-            self._log(
-                effective_question,
-                retrieval_ms,
-                0,
-                len(retrieved),
-                0,
-                "below_threshold",
-                kb_id=kb_id,
+            confirmation, pdf_att = self._finalize_pdf_attachment(
+                pdf_bytes, title, conversation_id
             )
-            below_res = QueryResult(
-                None,
-                False,
-                reason="below_threshold",
-                message=msg,
+            pdf_res = QueryResult(
+                confirmation,
+                True,
                 knowledge_base_id=kb_id,
                 conversation_id=conversation_id,
                 pedagogical_mode=resolved_mode,
                 strict_mode=resolved_strict,
+                attachments=[pdf_att],
             )
             self._save_turn(
-                conversation_id, display_question, below_res, kb_id, attachments=attachments
+                conversation_id,
+                display_question,
+                pdf_res,
+                kb_id,
+                attachments=attachments,
+                assistant_attachments=[pdf_att],
             )
             yield self._end_event(
-                "below_threshold",
-                message=msg,
+                None,
+                answer=confirmation,
                 conversation_id=conversation_id,
                 pedagogical_mode=resolved_mode,
                 strict_mode=resolved_strict,
+                grounded=True,
+                attachments=[pdf_att],
             )
             return
-
-        # Notificar fuentes recuperadas inicialmente
-        yield {
-            "event": "retrieved",
-            "data": {
-                "retrieved": [h.__dict__ for h in retrieved],
-                "retrieval_ms": retrieval_ms,
-            },
-        }
-
-        verification_hint, tool_data = self._detect_and_run_tools(search_query)
-        if can_mcp:
-            yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
-            mcp_text, mcp_attachments, mcp_error_note = await self._arun_mcp_step(
-                effective_question, conversation_id, active_llm
-            )
-            extra_hint = mcp_text or mcp_error_note
-            if mcp_attachments and extra_hint:
-                extra_hint += (
-                    "\n[El diagrama gráfico ya se adjunta en pantalla vía la herramienta MCP "
-                    "(Model Context Protocol); NO interpretes 'MCP' como un componente de "
-                    "hardware, NO dibujes diagramas ASCII en texto y respondé de forma breve.]"
-                )
-            if extra_hint:
-                verification_hint = (
-                    f"{verification_hint}\n---\n{extra_hint}" if verification_hint else extra_hint
-                )
-        context = format_context(hits)
 
         if self.settings.enable_professor:
             prompt_template = build_professor_prompt(

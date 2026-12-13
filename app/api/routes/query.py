@@ -94,6 +94,7 @@ def query(req: QueryRequest, service: RAGService = Depends(get_rag_service)) -> 
         strict_mode=req.strict_mode,
         llm_profile=req.llm_profile,
         image=validated_image,
+        generate_pdf=req.generate_pdf,
     )
     msg = None if result.grounded else (result.message or MESSAGES.get(result.reason or ""))
     return QueryResponse(
@@ -132,11 +133,12 @@ async def query_stream(
     """Endpoint de streaming por Server-Sent Events (SSE). Emite tokens a medida que se generan."""
     validated_image = _decode_request_image(req, service)
     # Validamos que la conversación pertenezca a la KB (422/404), la KB exista (404)
-    # o que el índice esté disponible (409) antes de abrir SSE
-    resolved_kb, _ = service._validate_and_resolve_conv_kb(
+    # o que el índice esté disponible (409) antes de abrir SSE, reutilizando el resultado
+    resolved_kb, history = service._validate_and_resolve_conv_kb(
         req.conversation_id, req.knowledge_base_id
     )
-    service._resolve_kb(resolved_kb)
+    kb_id, kb_name, is_empty_kb = service._resolve_kb(resolved_kb)
+    prevalidated = (history, kb_id, kb_name, is_empty_kb)
 
     async def event_generator():
         async for item in service.stream_answer(
@@ -148,6 +150,8 @@ async def query_stream(
             strict_mode=req.strict_mode,
             llm_profile=req.llm_profile,
             image=validated_image,
+            generate_pdf=req.generate_pdf,
+            _prevalidated=prevalidated,
         ):
             if await request.is_disconnected():
                 break
