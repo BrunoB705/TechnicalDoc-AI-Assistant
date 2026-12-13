@@ -1,3 +1,4 @@
+import re
 from typing import Any
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
@@ -74,10 +75,20 @@ CONVERSATIONAL_PROMPT = ChatPromptTemplate.from_messages(
 )
 
 
-def format_history(history: list[tuple[str, str]]) -> str:
-    return "\n".join(
-        f"{'Usuario' if role == 'user' else 'Asistente'}: {content}" for role, content in history
-    )
+def format_history(
+    history: list[tuple[str, str]],
+    *,
+    max_messages: int | None = None,
+    max_chars_per_message: int | None = None,
+) -> str:
+    items = history[-max_messages:] if max_messages is not None and max_messages > 0 else history
+    lines = []
+    for role, content in items:
+        text = content
+        if max_chars_per_message is not None and len(text) > max_chars_per_message:
+            text = text[:max_chars_per_message].rstrip() + "…"
+        lines.append(f"{'Usuario' if role == 'user' else 'Asistente'}: {text}")
+    return "\n".join(lines)
 
 
 _PEDAGOGICAL_MODE_INSTRUCTIONS: dict[str, str] = {
@@ -226,9 +237,7 @@ No resuelvas el problema todavía; respondé en español en un párrafo o viñet
 def build_vision_extract_messages(image_data_uri: str, question: str) -> list[BaseMessage]:
     """Construye los mensajes para extraer una transcripción/descripción estructurada."""
     user_text = (
-        f"Pregunta del usuario: {question.strip()}\n"
-        if question and question.strip()
-        else ""
+        f"Pregunta del usuario: {question.strip()}\n" if question and question.strip() else ""
     ) + "Describí y transcribí el contenido técnico de esta imagen."
     return [
         SystemMessage(content=VISION_EXTRACT_SYSTEM_PROMPT),
@@ -336,7 +345,8 @@ def build_mcp_router_messages(
     )
     human_text = f"CONSULTA: {question}"
     if history:
-        human_text = f"HISTORIAL RECIENTE:\n{format_history(history)}\n\n{human_text}"
+        compact_history = format_history(history, max_messages=6, max_chars_per_message=1000)
+        human_text = f"HISTORIAL RECIENTE:\n{compact_history}\n\n{human_text}"
     if error_feedback:
         human_text += (
             f"\n\nEl intento anterior falló con este error: {error_feedback}\n"
@@ -374,3 +384,65 @@ ya se adjunta automáticamente en pantalla.
     if history:
         human_text = f"HISTORIAL DE CONVERSACIÓN:\n{format_history(history)}\n\n{human_text}"
     return [SystemMessage(content=system_text), HumanMessage(content=human_text)]
+
+
+_PDF_INTENT_RE = re.compile(
+    r"\b(?:cre[aá]|crear|cre[aá]me|gener[aá]|generar|gener[aá]me|hac[eé]|hacer|haceme|"
+    r"arm[aá]|armar|arm[aá]me|export[aá]|exportar|prepar[aá]|prepar[aá]me)\b"
+    r"(?:\s+\S+){0,5}\s+\bpdf\b",
+    re.IGNORECASE,
+)
+
+
+def detect_pdf_intent(question: str, explicit_flag: bool = False) -> bool:
+    """Detecta si la consulta debe compilarse en un documento PDF descargable."""
+    if explicit_flag:
+        return True
+    return bool(_PDF_INTENT_RE.search(question or ""))
+
+
+def build_pdf_document_system_prompt(strict_mode: bool = False, has_context: bool = False) -> str:
+    """Construye el system prompt para redactar un documento técnico autónomo en Markdown."""
+    if strict_mode and has_context:
+        grounding_rule = (
+            "- Modo estricto activo: basate ÚNICAMENTE en los fragmentos del contexto provisto. "
+            "Incluí marcadores de cita [1], [2] en cada afirmación respaldada para verificación interna "
+            "(luego se limpiarán automáticamente del PDF)."
+        )
+    elif has_context:
+        grounding_rule = (
+            "- Priorizá los fragmentos del contexto provisto y podés complementar con conocimiento técnico sólido."
+        )
+    else:
+        grounding_rule = (
+            "- No hay fragmentos específicos de la base; redactá el documento usando conocimiento técnico preciso y riguroso."
+        )
+
+    return f"""Sos un redactor técnico experto que elabora documentos de estudio y guías técnicas claras en Markdown.
+
+Reglas de formato para el documento PDF:
+- Empezá con un único título principal H1 (`# Título descriptivo`) acorde al pedido.
+- Organizá el contenido con secciones claras (`##`, `###`), listas, tablas Markdown y bloques de código cuando aporten claridad.
+- Para fórmulas matemáticas usá LaTeX válido: `$...$` inline y `$$...$$` en bloque.
+- No incluyas una sección final de "Fuentes" ni "Referencias", ni menciones al chat o al usuario (redactalo como un documento autónomo listo para estudiar o imprimir).
+- Si se adjunta un diagrama MCP, asumí que la imagen se incrustará al final y no dibujes diagramas ASCII.
+{grounding_rule}
+- Respondé en el mismo idioma del pedido (español por defecto)."""
+
+
+def build_pdf_document_messages(
+    question: str,
+    context: str | None,
+    history: list[tuple[str, str]] | None = None,
+    strict_mode: bool = False,
+) -> list[BaseMessage]:
+    """Construye los mensajes para generar el contenido Markdown de un documento PDF."""
+    has_context = bool((context or "").strip())
+    system_text = build_pdf_document_system_prompt(strict_mode=strict_mode, has_context=has_context)
+    parts: list[str] = []
+    if history:
+        parts.append(f"HISTORIAL RECIENTE:\n{format_history(history, max_messages=4, max_chars_per_message=800)}")
+    if has_context:
+        parts.append(f"CONTEXTO:\n{context}")
+    parts.append(f"PEDIDO DE DOCUMENTO:\n{question}")
+    return [SystemMessage(content=system_text), HumanMessage(content="\n\n".join(parts))]

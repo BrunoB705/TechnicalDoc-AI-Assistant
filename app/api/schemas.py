@@ -30,6 +30,10 @@ class QueryRequest(BaseModel):
         default=None,
         description="Imagen adjunta opcional (solo disponible en perfil opencode)",
     )
+    generate_pdf: bool = Field(
+        default=False,
+        description="Genera un documento PDF descargable a partir del pedido",
+    )
 
     @model_validator(mode="after")
     def validate_question_or_image(self) -> "QueryRequest":
