@@ -59,8 +59,8 @@ def test_build_professor_prompt_concise_mode_flag():
     concise = build_professor_prompt(mode="auto", concise_mode=True)
     normal_sys = normal.messages[0].prompt.template
     concise_sys = concise.messages[0].prompt.template
-    assert "MODO RÁPIDO" not in normal_sys
-    assert "MODO RÁPIDO" in concise_sys
+    assert "MODO CONCISO" not in normal_sys
+    assert "MODO CONCISO" in concise_sys
 
 
 def test_rag_service_answer_concise_mode_binds_token_limit(tmp_path: Path):

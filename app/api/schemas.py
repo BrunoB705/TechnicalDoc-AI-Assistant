@@ -36,7 +36,7 @@ class QueryRequest(BaseModel):
     )
     concise_mode: bool = Field(
         default=False,
-        description="Modo rápido: respuestas cortas, directas y sin relleno",
+        description="Respuestas cortas, concisas y sin relleno",
     )
 
     @model_validator(mode="after")

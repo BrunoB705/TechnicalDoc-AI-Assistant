@@ -182,7 +182,7 @@ def build_professor_system_prompt(
     concise_section = ""
     if concise_mode:
         concise_section = (
-            "\nMODO RÁPIDO ACTIVO (RESPUESTA CORTA Y PRECISA):\n"
+            "\nMODO CONCISO ACTIVO (RESPUESTA CORTA Y DIRECTA):\n"
             "- Respondé en un máximo de 4 a 6 líneas o bullets directos.\n"
             "- Prohibido incluir introducciones, contexto redundante o resúmenes de cierre.\n"
             "- Conservá la precisión técnica, fórmulas necesarias y citas [n].\n"
