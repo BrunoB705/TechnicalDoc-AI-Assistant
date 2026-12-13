@@ -175,3 +175,78 @@ def test_stream_answer_pdf_emits_status_and_end_without_raw_tokens(tmp_path: Pat
     assert end_data["grounded"] is True
     assert len(end_data["attachments"]) == 1
     assert end_data["attachments"][0]["mime_type"] == "application/pdf"
+
+
+def test_stream_answer_pdf_error_yields_error_event(tmp_path: Path):
+    from app.exceptions import PDFGenerationError
+
+    service, pdf_gen = _make_service(tmp_path, is_empty_kb=True)
+    pdf_gen.compile_markdown_to_pdf = AsyncMock(
+        side_effect=PDFGenerationError("Falta instalar Chromium")
+    )
+    conv = service.conversation_service.create_conversation(title="Test", kb_id="general")
+
+    async def collect():
+        return [
+            ev
+            async for ev in service.stream_answer(
+                "Resumen de caché",
+                conversation_id=conv.id,
+                strict_mode=False,
+                generate_pdf=True,
+            )
+        ]
+
+    events = asyncio.run(collect())
+    assert events[-1]["event"] == "error"
+    assert "Chromium" in events[-1]["data"]["detail"]
+
+
+def test_pdf_strict_true_preserves_code_indentation_and_array_indices(tmp_path: Path):
+    doc = Document(
+        page_content="La memoria caché usa arreglos.",
+        metadata={"source": "apunte.pdf", "page": 1, "knowledge_base_id": "general"},
+    )
+    md = (
+        "# Caché\n\n"
+        "La caché usa arreglos [1].\n\n"
+        "```python\ndef f(arr):\n    return arr[0] + arr[9]\n```\n"
+    )
+    service, pdf_gen = _make_service(tmp_path, hits=[(doc, 0.92)], llm_text=md)
+    conv = service.conversation_service.create_conversation(title="Test", kb_id="general")
+
+    res = service.answer(
+        "Resumen de caché",
+        conversation_id=conv.id,
+        strict_mode=True,
+        generate_pdf=True,
+    )
+    assert res.grounded is True
+    compiled_md = pdf_gen.compile_markdown_to_pdf_sync.call_args.args[0]
+    assert "    return arr[0] + arr[9]" in compiled_md
+    assert "[1]" not in compiled_md.splitlines()[2]
+
+
+def test_with_max_tokens_binds_num_predict_for_ollama(tmp_path: Path):
+    service, _ = _make_service(tmp_path, is_empty_kb=True)
+    ollama_llm = MagicMock()
+    ollama_llm._llm_type = "chat-ollama"
+    service._with_max_tokens(ollama_llm, 4096)
+    ollama_llm.bind.assert_called_once_with(num_predict=4096)
+
+
+def test_pdf_not_hits_with_mcp_keyword_still_generates_pdf(tmp_path: Path):
+    service, pdf_gen = _make_service(tmp_path, is_empty_kb=False, hits=[])
+    service.mcp_manager = MagicMock()
+    service.mcp_manager.list_tools.return_value = [MagicMock(name="logic_circuit")]
+    conv = service.conversation_service.create_conversation(title="Test", kb_id="general")
+
+    res = service.answer(
+        "Compuertas XOR",
+        conversation_id=conv.id,
+        strict_mode=False,
+        generate_pdf=True,
+    )
+    assert res.grounded is True
+    assert any(a["mime_type"] == "application/pdf" for a in res.attachments)
+    pdf_gen.compile_markdown_to_pdf_sync.assert_called_once()

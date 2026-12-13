@@ -40,6 +40,13 @@ def test_build_pdf_html_embeds_local_assets_and_images():
     assert "data:image/png;base64,AAA" in html
     assert "katex" in html.lower()
     assert "https://cdn.jsdelivr.net" not in html
+    assert "nonStandard: true" in html
+
+
+def test_build_pdf_html_escapes_script_breakout():
+    html = build_pdf_html("```html\n<script>alert(1)</script>\n```", "XSS")
+    assert "</script>\n```" not in html
+    assert "\\u003c/script>" in html
 
 
 def test_compile_markdown_to_pdf_missing_browser_raises():

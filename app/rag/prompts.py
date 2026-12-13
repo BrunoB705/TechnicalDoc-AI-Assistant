@@ -386,10 +386,14 @@ ya se adjunta automáticamente en pantalla.
     return [SystemMessage(content=system_text), HumanMessage(content=human_text)]
 
 
+_INFO_PDF_QUESTION_RE = re.compile(
+    r"^\s*¿?\s*(?:c[oó]mo|qu[eé]|cu[aá]l(?:es)?|por\s+qu[eé]|para\s+qu[eé]|se\s+puede)\b",
+    re.IGNORECASE,
+)
 _PDF_INTENT_RE = re.compile(
-    r"\b(?:cre[aá]|crear|cre[aá]me|gener[aá]|generar|gener[aá]me|hac[eé]|hacer|haceme|"
-    r"arm[aá]|armar|arm[aá]me|export[aá]|exportar|prepar[aá]|prepar[aá]me)\b"
-    r"(?:\s+\S+){0,5}\s+\bpdf\b",
+    r"\b(?:cre[aá]me|cre[aá]|gener[aá]me|gener[aá]|haceme|hac[eé]|"
+    r"arm[aá]me|arm[aá]|export[aá]|prepar[aá]me|prepar[aá]|quiero|necesito)\b"
+    r".*\bpdf\b",
     re.IGNORECASE,
 )
 
@@ -398,7 +402,10 @@ def detect_pdf_intent(question: str, explicit_flag: bool = False) -> bool:
     """Detecta si la consulta debe compilarse en un documento PDF descargable."""
     if explicit_flag:
         return True
-    return bool(_PDF_INTENT_RE.search(question or ""))
+    text = (question or "").strip()
+    if not text or _INFO_PDF_QUESTION_RE.match(text):
+        return False
+    return bool(_PDF_INTENT_RE.search(text))
 
 
 def build_pdf_document_system_prompt(strict_mode: bool = False, has_context: bool = False) -> str:

@@ -10,8 +10,9 @@ from app.api.schemas import ErrorResponse, QueryRequest, QueryResponse
 from app.config import Settings, get_settings
 from app.conversations.images import ValidatedImage, validate_and_decode_image
 from app.dependencies import get_rag_service
-from app.exceptions import RateLimitExceededError
+from app.exceptions import RateLimitExceededError, ReadOnlyModeError
 from app.rag.llm import is_opencode_configured
+from app.rag.prompts import detect_pdf_intent
 from app.rag.service import MESSAGES, RAGService
 
 router = APIRouter()
@@ -131,6 +132,12 @@ async def query_stream(
     service: RAGService = Depends(get_rag_service),
 ) -> StreamingResponse:
     """Endpoint de streaming por Server-Sent Events (SSE). Emite tokens a medida que se generan."""
+    if (
+        req.conversation_id
+        and service.settings.read_only_mode
+        and detect_pdf_intent(req.question, req.generate_pdf)
+    ):
+        raise ReadOnlyModeError("No se pueden generar PDFs en modo solo lectura.")
     validated_image = _decode_request_image(req, service)
     # Validamos que la conversación pertenezca a la KB (422/404), la KB exista (404)
     # o que el índice esté disponible (409) antes de abrir SSE, reutilizando el resultado

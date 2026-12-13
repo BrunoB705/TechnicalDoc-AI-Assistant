@@ -86,7 +86,12 @@ def build_pdf_html(
                 + "</section>"
             )
 
-    md_json = json.dumps(markdown_text or "", ensure_ascii=False)
+    md_json = (
+        json.dumps(markdown_text or "", ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
     safe_title = html.escape(title or "Documento técnico")
 
     return f"""<!DOCTYPE html>
@@ -216,14 +221,30 @@ def build_pdf_html(
   <script>{marked_katex_js}</script>
   <script>
     (async function () {{
-      const md = {md_json};
+      function normalizeMathDelimiters(text) {{
+        return String(text || "")
+          .replace(/\\\\\\[([\\s\\S]*?)\\\\\\]/g, (_, inner) => `$$${{inner}}$$`)
+          .replace(/\\\\\\((.+?)\\\\\\)/g, (_, inner) => `$${{inner}}$`);
+      }}
+      const md = normalizeMathDelimiters({md_json});
+      const target = document.getElementById("content");
       if (typeof marked !== "undefined") {{
         if (typeof markedKatex === "function") {{
-          marked.use(markedKatex({{ throwOnError: false }}));
+          marked.use(markedKatex({{ throwOnError: false, nonStandard: true }}));
         }}
-        document.getElementById("content").innerHTML = marked.parse(md);
+        const tpl = document.createElement("template");
+        tpl.innerHTML = marked.parse(md);
+        tpl.content.querySelectorAll("script, iframe, object, embed").forEach((el) => el.remove());
+        tpl.content.querySelectorAll("*").forEach((el) => {{
+          for (const attr of Array.from(el.attributes)) {{
+            if (attr.name.toLowerCase().startsWith("on")) {{
+              el.removeAttribute(attr.name);
+            }}
+          }}
+        }});
+        target.appendChild(tpl.content);
       }} else {{
-        document.getElementById("content").textContent = md;
+        target.textContent = md;
       }}
       if (document.fonts && document.fonts.ready) {{
         await document.fonts.ready;
@@ -250,6 +271,20 @@ class PDFGenerator:
                 browser = await p.chromium.launch(headless=True)
                 try:
                     page = await browser.new_page()
+                    assets_prefix = _ASSETS_DIR.as_uri().rstrip("/") + "/"
+
+                    async def _restrict_requests(route):
+                        req_url = route.request.url
+                        if (
+                            req_url == "about:blank"
+                            or req_url.startswith("data:")
+                            or req_url.startswith(assets_prefix)
+                        ):
+                            await route.continue_()
+                        else:
+                            await route.abort()
+
+                    await page.route("**/*", _restrict_requests)
                     await page.set_content(html_doc, wait_until="load")
                     await page.wait_for_function("window.__PDF_READY__ === true", timeout=15000)
                     pdf_bytes = await page.pdf(

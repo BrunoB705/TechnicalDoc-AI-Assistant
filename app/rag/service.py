@@ -35,6 +35,7 @@ from app.exceptions import (
     EmptyIndexError,
     InvalidConversationError,
     LLMUnavailableError,
+    PDFGenerationError,
     ReadOnlyModeError,
     VisionNotSupportedError,
 )
@@ -288,11 +289,16 @@ class RAGService:
     @staticmethod
     def _with_max_tokens(llm: BaseChatModel, max_tokens: int) -> BaseChatModel:
         """Limita tokens de salida en llamadas auxiliares cuando el cliente lo soporta."""
-        if getattr(llm, "_llm_type", None) == "openai-chat" and hasattr(llm, "bind"):
-            try:
+        llm_type = getattr(llm, "_llm_type", None)
+        if not hasattr(llm, "bind"):
+            return llm
+        try:
+            if llm_type == "openai-chat":
                 return llm.bind(max_tokens=max_tokens)  # type: ignore[return-value]
-            except Exception:
-                return llm
+            if llm_type == "chat-ollama":
+                return llm.bind(num_predict=max_tokens)  # type: ignore[return-value]
+        except Exception:
+            return llm
         return llm
 
     def _condense_question(
@@ -1299,6 +1305,17 @@ class RAGService:
         confirmation = f"Listo, generé el PDF **{title}**."
         return confirmation, att
 
+    @staticmethod
+    def _validate_strict_pdf_citations(raw_md: str, hits: list[SourceHit]) -> str | None:
+        """Valida respaldo estricto sin alterar indentación de código ni índices de arreglos."""
+        text = (raw_md or "").strip()
+        if not text or NO_EVIDENCE in text:
+            return "model_refused"
+        cited = [c for c in extract_citations(text) if 1 <= c <= len(hits)]
+        if not cited:
+            return "no_citations"
+        return None
+
     def answer(
         self,
         question: str,
@@ -1492,6 +1509,46 @@ class RAGService:
             allow_step_back=self.settings.enable_step_back and image is None,
         )
         if not hits:
+            if wants_pdf and not resolved_strict:
+                if can_mcp:
+                    _, mcp_attachments, _ = self._run_mcp_step(
+                        effective_question, conversation_id, active_llm, history=history
+                    )
+                raw_md = self._generate_pdf_markdown(
+                    effective_question,
+                    context=None,
+                    history=history,
+                    strict_mode=False,
+                    llm=active_llm,
+                )
+                clean_md = strip_citation_markers(raw_md)
+                title = extract_document_title(clean_md, fallback=display_question)
+                embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
+                pdf_bytes = self.pdf_generator.compile_markdown_to_pdf_sync(
+                    clean_md, title, embedded_images=embedded
+                )
+                confirmation, pdf_att = self._finalize_pdf_attachment(
+                    pdf_bytes, title, conversation_id
+                )
+                result = QueryResult(
+                    confirmation,
+                    True,
+                    knowledge_base_id=kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                    attachments=[pdf_att],
+                )
+                self._save_turn(
+                    conversation_id,
+                    display_question,
+                    result,
+                    kb_id,
+                    attachments=attachments,
+                    assistant_attachments=[pdf_att],
+                )
+                return result
+
             if can_mcp and not resolved_strict:
                 mcp_text, mcp_attachments, mcp_error_note = self._run_mcp_step(
                     effective_question, conversation_id, active_llm, history=history
@@ -1547,46 +1604,6 @@ class RAGService:
                 )
                 self._save_turn(
                     conversation_id, display_question, result, kb_id, attachments=attachments
-                )
-                return result
-
-            if wants_pdf and not resolved_strict:
-                if can_mcp:
-                    _, mcp_attachments, _ = self._run_mcp_step(
-                        effective_question, conversation_id, active_llm, history=history
-                    )
-                raw_md = self._generate_pdf_markdown(
-                    effective_question,
-                    context=None,
-                    history=history,
-                    strict_mode=False,
-                    llm=active_llm,
-                )
-                clean_md = strip_citation_markers(raw_md)
-                title = extract_document_title(clean_md, fallback=display_question)
-                embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
-                pdf_bytes = self.pdf_generator.compile_markdown_to_pdf_sync(
-                    clean_md, title, embedded_images=embedded
-                )
-                confirmation, pdf_att = self._finalize_pdf_attachment(
-                    pdf_bytes, title, conversation_id
-                )
-                result = QueryResult(
-                    confirmation,
-                    True,
-                    knowledge_base_id=kb_id,
-                    conversation_id=conversation_id,
-                    pedagogical_mode=resolved_mode,
-                    strict_mode=resolved_strict,
-                    attachments=[pdf_att],
-                )
-                self._save_turn(
-                    conversation_id,
-                    display_question,
-                    result,
-                    kb_id,
-                    attachments=attachments,
-                    assistant_attachments=[pdf_att],
                 )
                 return result
 
@@ -1647,30 +1664,36 @@ class RAGService:
                 llm=active_llm,
             )
             if resolved_strict:
-                verified = self._finalize_generation(
-                    raw_md,
-                    context,
-                    effective_question,
-                    retrieved,
-                    hits,
-                    retrieval_ms,
-                    t1,
-                    kb_id,
-                    history=history,
-                    conversation_id=conversation_id,
-                    pedagogical_mode=resolved_mode,
-                    strict_mode=resolved_strict,
-                    verification_hint=verification_hint,
-                    tool_data=tool_data,
-                    llm=active_llm,
-                    image_data_uri=image_data_uri,
-                )
-                if not verified.grounded:
-                    self._save_turn(
-                        conversation_id, display_question, verified, kb_id, attachments=attachments
+                fail_reason = self._validate_strict_pdf_citations(raw_md, hits)
+                if fail_reason == "no_citations":
+                    raw_md = self._generate_pdf_markdown(
+                        effective_question + CITATION_REMINDER,
+                        context=context,
+                        history=history,
+                        strict_mode=True,
+                        llm=active_llm,
                     )
-                    return verified
-                raw_md = verified.answer or raw_md
+                    fail_reason = self._validate_strict_pdf_citations(raw_md, hits)
+                if fail_reason is not None:
+                    abstention = QueryResult(
+                        None,
+                        False,
+                        retrieved=retrieved,
+                        reason=fail_reason,
+                        message=MESSAGES[fail_reason],
+                        knowledge_base_id=kb_id,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                    )
+                    self._save_turn(
+                        conversation_id,
+                        display_question,
+                        abstention,
+                        kb_id,
+                        attachments=attachments,
+                    )
+                    return abstention
             clean_md = strip_citation_markers(raw_md)
             title = extract_document_title(clean_md, fallback=display_question)
             embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
@@ -2023,31 +2046,40 @@ class RAGService:
                     self._resolve_llm(llm_profile), conversation_id
                 )
                 if is_empty_kb and wants_pdf and not resolved_strict:
-                    if can_mcp:
-                        yield {
-                            "event": "status",
-                            "data": {"message": "Generando circuito con MCP..."},
-                        }
-                        _, mcp_attachments, _ = await self._arun_mcp_step(
-                            effective_question, conversation_id, active_llm, history=history
+                    try:
+                        if can_mcp:
+                            yield {
+                                "event": "status",
+                                "data": {"message": "Generando circuito con MCP..."},
+                            }
+                            _, mcp_attachments, _ = await self._arun_mcp_step(
+                                effective_question, conversation_id, active_llm, history=history
+                            )
+                        yield {"event": "status", "data": {"message": "Redactando documento..."}}
+                        raw_md = await self._agenerate_pdf_markdown(
+                            effective_question,
+                            context=None,
+                            history=history,
+                            strict_mode=False,
+                            llm=active_llm,
                         )
-                    yield {"event": "status", "data": {"message": "Redactando documento..."}}
-                    raw_md = await self._agenerate_pdf_markdown(
-                        effective_question,
-                        context=None,
-                        history=history,
-                        strict_mode=False,
-                        llm=active_llm,
-                    )
-                    yield {"event": "status", "data": {"message": "Compilando PDF..."}}
-                    clean_md = strip_citation_markers(raw_md)
-                    title = extract_document_title(clean_md, fallback=display_question)
-                    embedded = self._attachments_to_embedded_images(
-                        conversation_id, mcp_attachments
-                    )
-                    pdf_bytes = await self.pdf_generator.compile_markdown_to_pdf(
-                        clean_md, title, embedded_images=embedded
-                    )
+                        yield {"event": "status", "data": {"message": "Compilando PDF..."}}
+                        clean_md = strip_citation_markers(raw_md)
+                        title = extract_document_title(clean_md, fallback=display_question)
+                        embedded = self._attachments_to_embedded_images(
+                            conversation_id, mcp_attachments
+                        )
+                        pdf_bytes = await self.pdf_generator.compile_markdown_to_pdf(
+                            clean_md, title, embedded_images=embedded
+                        )
+                    except (PDFGenerationError, LLMUnavailableError) as exc:
+                        err_code = (
+                            "pdf_generation_failed"
+                            if isinstance(exc, PDFGenerationError)
+                            else "llm_unavailable"
+                        )
+                        yield {"event": "error", "data": {"error": err_code, "detail": str(exc)}}
+                        return
                     confirmation, pdf_att = self._finalize_pdf_attachment(
                         pdf_bytes, title, conversation_id
                     )
@@ -2186,6 +2218,84 @@ class RAGService:
                 allow_step_back=self.settings.enable_step_back and image is None,
             )
             if not hits:
+                if wants_pdf and not resolved_strict:
+                    try:
+                        if can_mcp:
+                            if mcp_task is not None:
+                                if not mcp_task.done():
+                                    yield {
+                                        "event": "status",
+                                        "data": {"message": "Generando circuito con MCP..."},
+                                    }
+                                _, mcp_attachments, _ = await mcp_task
+                                mcp_task = None
+                            else:
+                                yield {
+                                    "event": "status",
+                                    "data": {"message": "Generando circuito con MCP..."},
+                                }
+                                _, mcp_attachments, _ = await self._arun_mcp_step(
+                                    effective_question,
+                                    conversation_id,
+                                    active_llm,
+                                    history=history,
+                                )
+                        yield {"event": "status", "data": {"message": "Redactando documento..."}}
+                        raw_md = await self._agenerate_pdf_markdown(
+                            effective_question,
+                            context=None,
+                            history=history,
+                            strict_mode=False,
+                            llm=active_llm,
+                        )
+                        yield {"event": "status", "data": {"message": "Compilando PDF..."}}
+                        clean_md = strip_citation_markers(raw_md)
+                        title = extract_document_title(clean_md, fallback=display_question)
+                        embedded = self._attachments_to_embedded_images(
+                            conversation_id, mcp_attachments
+                        )
+                        pdf_bytes = await self.pdf_generator.compile_markdown_to_pdf(
+                            clean_md, title, embedded_images=embedded
+                        )
+                    except (PDFGenerationError, LLMUnavailableError) as exc:
+                        err_code = (
+                            "pdf_generation_failed"
+                            if isinstance(exc, PDFGenerationError)
+                            else "llm_unavailable"
+                        )
+                        yield {"event": "error", "data": {"error": err_code, "detail": str(exc)}}
+                        return
+                    confirmation, pdf_att = self._finalize_pdf_attachment(
+                        pdf_bytes, title, conversation_id
+                    )
+                    pdf_res = QueryResult(
+                        confirmation,
+                        True,
+                        knowledge_base_id=kb_id,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                        attachments=[pdf_att],
+                    )
+                    self._save_turn(
+                        conversation_id,
+                        display_question,
+                        pdf_res,
+                        kb_id,
+                        attachments=attachments,
+                        assistant_attachments=[pdf_att],
+                    )
+                    yield self._end_event(
+                        None,
+                        answer=confirmation,
+                        conversation_id=conversation_id,
+                        pedagogical_mode=resolved_mode,
+                        strict_mode=resolved_strict,
+                        grounded=True,
+                        attachments=[pdf_att],
+                    )
+                    return
+
                 if can_mcp and not resolved_strict:
                     try:
                         if mcp_task is not None:
@@ -2256,63 +2366,6 @@ class RAGService:
                         attachments=attachments,
                     ):
                         yield item
-                    return
-
-                if wants_pdf and not resolved_strict:
-                    if can_mcp:
-                        yield {
-                            "event": "status",
-                            "data": {"message": "Generando circuito con MCP..."},
-                        }
-                        _, mcp_attachments, _ = await self._arun_mcp_step(
-                            effective_question, conversation_id, active_llm, history=history
-                        )
-                    yield {"event": "status", "data": {"message": "Redactando documento..."}}
-                    raw_md = await self._agenerate_pdf_markdown(
-                        effective_question,
-                        context=None,
-                        history=history,
-                        strict_mode=False,
-                        llm=active_llm,
-                    )
-                    yield {"event": "status", "data": {"message": "Compilando PDF..."}}
-                    clean_md = strip_citation_markers(raw_md)
-                    title = extract_document_title(clean_md, fallback=display_question)
-                    embedded = self._attachments_to_embedded_images(
-                        conversation_id, mcp_attachments
-                    )
-                    pdf_bytes = await self.pdf_generator.compile_markdown_to_pdf(
-                        clean_md, title, embedded_images=embedded
-                    )
-                    confirmation, pdf_att = self._finalize_pdf_attachment(
-                        pdf_bytes, title, conversation_id
-                    )
-                    pdf_res = QueryResult(
-                        confirmation,
-                        True,
-                        knowledge_base_id=kb_id,
-                        conversation_id=conversation_id,
-                        pedagogical_mode=resolved_mode,
-                        strict_mode=resolved_strict,
-                        attachments=[pdf_att],
-                    )
-                    self._save_turn(
-                        conversation_id,
-                        display_question,
-                        pdf_res,
-                        kb_id,
-                        attachments=attachments,
-                        assistant_attachments=[pdf_att],
-                    )
-                    yield self._end_event(
-                        None,
-                        answer=confirmation,
-                        conversation_id=conversation_id,
-                        pedagogical_mode=resolved_mode,
-                        strict_mode=resolved_strict,
-                        grounded=True,
-                        attachments=[pdf_att],
-                    )
                     return
 
                 msg = (
@@ -2418,54 +2471,68 @@ class RAGService:
                         mcp_task.exception()
         context = format_context(hits)
         if wants_pdf:
-            yield {"event": "status", "data": {"message": "Redactando documento..."}}
-            t1 = time.perf_counter()
-            raw_md = await self._agenerate_pdf_markdown(
-                effective_question,
-                context=context,
-                history=history,
-                strict_mode=resolved_strict,
-                llm=active_llm,
-            )
-            if resolved_strict:
-                verified = await self._afinalize_generation(
-                    raw_md,
-                    context,
+            try:
+                yield {"event": "status", "data": {"message": "Redactando documento..."}}
+                raw_md = await self._agenerate_pdf_markdown(
                     effective_question,
-                    retrieved,
-                    hits,
-                    retrieval_ms,
-                    t1,
-                    kb_id,
+                    context=context,
                     history=history,
-                    conversation_id=conversation_id,
-                    pedagogical_mode=resolved_mode,
                     strict_mode=resolved_strict,
-                    verification_hint=verification_hint,
-                    tool_data=tool_data,
                     llm=active_llm,
-                    image_data_uri=image.data_uri if image is not None else None,
                 )
-                if not verified.grounded:
-                    self._save_turn(
-                        conversation_id, display_question, verified, kb_id, attachments=attachments
-                    )
-                    yield self._end_event(
-                        verified.reason,
-                        message=verified.message,
-                        conversation_id=conversation_id,
-                        pedagogical_mode=resolved_mode,
-                        strict_mode=resolved_strict,
-                    )
-                    return
-                raw_md = verified.answer or raw_md
-            yield {"event": "status", "data": {"message": "Compilando PDF..."}}
-            clean_md = strip_citation_markers(raw_md)
-            title = extract_document_title(clean_md, fallback=display_question)
-            embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
-            pdf_bytes = await self.pdf_generator.compile_markdown_to_pdf(
-                clean_md, title, embedded_images=embedded
-            )
+                if resolved_strict:
+                    fail_reason = self._validate_strict_pdf_citations(raw_md, hits)
+                    if fail_reason == "no_citations":
+                        raw_md = await self._agenerate_pdf_markdown(
+                            effective_question + CITATION_REMINDER,
+                            context=context,
+                            history=history,
+                            strict_mode=True,
+                            llm=active_llm,
+                        )
+                        fail_reason = self._validate_strict_pdf_citations(raw_md, hits)
+                    if fail_reason is not None:
+                        abstention = QueryResult(
+                            None,
+                            False,
+                            retrieved=retrieved,
+                            reason=fail_reason,
+                            message=MESSAGES[fail_reason],
+                            knowledge_base_id=kb_id,
+                            conversation_id=conversation_id,
+                            pedagogical_mode=resolved_mode,
+                            strict_mode=resolved_strict,
+                        )
+                        self._save_turn(
+                            conversation_id,
+                            display_question,
+                            abstention,
+                            kb_id,
+                            attachments=attachments,
+                        )
+                        yield self._end_event(
+                            fail_reason,
+                            message=MESSAGES[fail_reason],
+                            conversation_id=conversation_id,
+                            pedagogical_mode=resolved_mode,
+                            strict_mode=resolved_strict,
+                        )
+                        return
+                yield {"event": "status", "data": {"message": "Compilando PDF..."}}
+                clean_md = strip_citation_markers(raw_md)
+                title = extract_document_title(clean_md, fallback=display_question)
+                embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
+                pdf_bytes = await self.pdf_generator.compile_markdown_to_pdf(
+                    clean_md, title, embedded_images=embedded
+                )
+            except (PDFGenerationError, LLMUnavailableError) as exc:
+                err_code = (
+                    "pdf_generation_failed"
+                    if isinstance(exc, PDFGenerationError)
+                    else "llm_unavailable"
+                )
+                yield {"event": "error", "data": {"error": err_code, "detail": str(exc)}}
+                return
             confirmation, pdf_att = self._finalize_pdf_attachment(
                 pdf_bytes, title, conversation_id
             )

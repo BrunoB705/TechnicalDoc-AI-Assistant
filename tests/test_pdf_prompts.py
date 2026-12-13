@@ -18,6 +18,9 @@ def test_detect_pdf_intent():
     assert detect_pdf_intent("Haceme un pdf sobre IEEE 754") is True
     assert detect_pdf_intent("Creá un documento PDF de compuertas lógicas") is True
     assert detect_pdf_intent("¿Cómo puedo leer un archivo PDF en Python?") is False
+    assert detect_pdf_intent("¿Cómo puedo generar un PDF en Python?") is False
+    assert detect_pdf_intent("¿Cómo crear un PDF con ReportLab?") is False
+    assert detect_pdf_intent("Generame un resumen completo de memoria caché en PDF") is True
     assert detect_pdf_intent("¿Qué es un PDF?") is False
     assert detect_pdf_intent("Explicame la memoria caché") is False
 
