@@ -59,3 +59,9 @@ def test_compile_markdown_to_pdf_missing_browser_raises():
         mock_pw.return_value = cm
         with pytest.raises(PDFGenerationError, match="playwright install chromium"):
             asyncio.run(gen.compile_markdown_to_pdf("# Hola", "Hola"))
+
+
+def test_compile_markdown_to_pdf_empty_content_raises():
+    gen = PDFGenerator()
+    with pytest.raises(PDFGenerationError, match="vacío|contenido"):
+        asyncio.run(gen.compile_markdown_to_pdf("   \n  ", "Vacío"))

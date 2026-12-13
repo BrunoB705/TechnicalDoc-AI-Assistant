@@ -1258,7 +1258,12 @@ class RAGService:
         except _LLM_CONNECTION_ERRORS as exc:
             logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
             raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
-        return str(msg.content).strip()
+        text = str(msg.content).strip()
+        if not text:
+            raise PDFGenerationError(
+                "El modelo devolvió una respuesta vacía al redactar el documento PDF."
+            )
+        return text
 
     async def _agenerate_pdf_markdown(
         self,
@@ -1277,7 +1282,12 @@ class RAGService:
         except _LLM_CONNECTION_ERRORS as exc:
             logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
             raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
-        return str(msg.content).strip()
+        text = str(msg.content).strip()
+        if not text:
+            raise PDFGenerationError(
+                "El modelo devolvió una respuesta vacía al redactar el documento PDF."
+            )
+        return text
 
     def _finalize_pdf_attachment(
         self,

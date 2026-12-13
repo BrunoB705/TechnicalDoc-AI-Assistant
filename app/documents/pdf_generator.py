@@ -265,6 +265,8 @@ class PDFGenerator:
         title: str,
         embedded_images: list[dict[str, Any]] | None = None,
     ) -> bytes:
+        if not (markdown_text or "").strip():
+            raise PDFGenerationError("No hay contenido para generar el documento PDF.")
         html_doc = build_pdf_html(markdown_text, title, embedded_images=embedded_images)
         try:
             async with async_playwright() as p:

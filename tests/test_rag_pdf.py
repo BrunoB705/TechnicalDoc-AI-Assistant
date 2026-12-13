@@ -250,3 +250,24 @@ def test_pdf_not_hits_with_mcp_keyword_still_generates_pdf(tmp_path: Path):
     assert res.grounded is True
     assert any(a["mime_type"] == "application/pdf" for a in res.attachments)
     pdf_gen.compile_markdown_to_pdf_sync.assert_called_once()
+
+
+def test_stream_answer_pdf_empty_llm_response_yields_error(tmp_path: Path):
+    service, pdf_gen = _make_service(tmp_path, is_empty_kb=True, llm_text="   ")
+    conv = service.conversation_service.create_conversation(title="Test", kb_id="general")
+
+    async def collect():
+        return [
+            ev
+            async for ev in service.stream_answer(
+                "Resumen de caché",
+                conversation_id=conv.id,
+                strict_mode=False,
+                generate_pdf=True,
+            )
+        ]
+
+    events = asyncio.run(collect())
+    assert events[-1]["event"] == "error"
+    assert events[-1]["data"]["error"] == "pdf_generation_failed"
+    pdf_gen.compile_markdown_to_pdf.assert_not_called()
