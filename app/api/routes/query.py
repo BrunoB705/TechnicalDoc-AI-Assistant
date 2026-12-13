@@ -96,6 +96,7 @@ def query(req: QueryRequest, service: RAGService = Depends(get_rag_service)) -> 
         llm_profile=req.llm_profile,
         image=validated_image,
         generate_pdf=req.generate_pdf,
+        concise_mode=req.concise_mode,
     )
     msg = None if result.grounded else (result.message or MESSAGES.get(result.reason or ""))
     return QueryResponse(
@@ -158,6 +159,7 @@ async def query_stream(
             llm_profile=req.llm_profile,
             image=validated_image,
             generate_pdf=req.generate_pdf,
+            concise_mode=req.concise_mode,
             _prevalidated=prevalidated,
         ):
             if await request.is_disconnected():

@@ -6,6 +6,7 @@ const form = $("ask-form");
 const questionEl = $("question");
 const askBtn = $("ask-btn");
 const pdfModeChip = $("pdf-mode-chip");
+const conciseModeChip = $("concise-mode-chip");
 const downloadBtn = $("download-btn");
 const kbSelect = $("kb-select");
 
@@ -21,6 +22,7 @@ let latestQuestion = "";
 let selectedPedagogicalMode = "auto";
 let isStrictMode = false;
 let isPdfMode = false;
+let isConciseMode = false;
 let selectedLlmProfile = "local";
 let llmProfileInitialized = false;
 let pendingImage = null;
@@ -738,6 +740,7 @@ async function ask(question, topK, imageAttachment = null, options = {}) {
       strict_mode: isStrictMode,
       llm_profile: selectedLlmProfile,
       generate_pdf: generatePdf,
+      concise_mode: isConciseMode,
     };
     if (topK) body.top_k = topK;
     if (activeConversationId) body.conversation_id = activeConversationId;
@@ -872,6 +875,12 @@ pdfModeChip?.addEventListener("click", () => {
   isPdfMode = !isPdfMode;
   pdfModeChip.classList.toggle("active", isPdfMode);
   pdfModeChip.setAttribute("aria-pressed", String(isPdfMode));
+});
+
+conciseModeChip?.addEventListener("click", () => {
+  isConciseMode = !isConciseMode;
+  conciseModeChip.classList.toggle("active", isConciseMode);
+  conciseModeChip.setAttribute("aria-pressed", String(isConciseMode));
 });
 
 downloadBtn?.addEventListener("click", () => {

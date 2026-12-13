@@ -34,6 +34,10 @@ class QueryRequest(BaseModel):
         default=False,
         description="Genera un documento PDF descargable a partir del pedido",
     )
+    concise_mode: bool = Field(
+        default=False,
+        description="Modo rápido: respuestas cortas, directas y sin relleno",
+    )
 
     @model_validator(mode="after")
     def validate_question_or_image(self) -> "QueryRequest":

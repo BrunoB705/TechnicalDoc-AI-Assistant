@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     default_llm_profile: Literal["local", "opencode"] = "local"
     llm_timeout: float = 120.0  # segundos
     max_output_tokens: int = 1024
+    concise_max_output_tokens: int = 400
     pdf_max_output_tokens: int = 4096
 
     embedding_model: str = "intfloat/multilingual-e5-small"

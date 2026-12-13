@@ -456,8 +456,11 @@ class RAGService:
         verification_hint: str | None = None,
         llm: BaseChatModel | None = None,
         image_data_uri: str | None = None,
+        concise_mode: bool = False,
     ) -> str:
         active_llm = llm or self.llm
+        if concise_mode:
+            active_llm = self._with_max_tokens(active_llm, self.settings.concise_max_output_tokens)
         try:
             if self.settings.enable_professor:
                 prompt_template = build_professor_prompt(
@@ -465,6 +468,7 @@ class RAGService:
                     strict_mode=strict_mode,
                     verification_hint=verification_hint,
                     has_history=bool(history),
+                    concise_mode=concise_mode,
                 )
             elif history:
                 prompt_template = CONVERSATIONAL_PROMPT
@@ -495,8 +499,11 @@ class RAGService:
         verification_hint: str | None = None,
         llm: BaseChatModel | None = None,
         image_data_uri: str | None = None,
+        concise_mode: bool = False,
     ) -> str:
         active_llm = llm or self.llm
+        if concise_mode:
+            active_llm = self._with_max_tokens(active_llm, self.settings.concise_max_output_tokens)
         try:
             if self.settings.enable_professor:
                 prompt_template = build_professor_prompt(
@@ -504,6 +511,7 @@ class RAGService:
                     strict_mode=strict_mode,
                     verification_hint=verification_hint,
                     has_history=bool(history),
+                    concise_mode=concise_mode,
                 )
             elif history:
                 prompt_template = CONVERSATIONAL_PROMPT
@@ -1337,6 +1345,7 @@ class RAGService:
         llm_profile: str | None = None,
         image: ValidatedImage | None = None,
         generate_pdf: bool = False,
+        concise_mode: bool = False,
     ) -> QueryResult:
         if image is not None:
             self.validate_vision_profile(llm_profile)
@@ -1741,6 +1750,7 @@ class RAGService:
             verification_hint=verification_hint,
             llm=active_llm,
             image_data_uri=image_data_uri,
+            concise_mode=concise_mode,
         )
         result = self._finalize_generation(
             text,
@@ -1982,6 +1992,7 @@ class RAGService:
         llm_profile: str | None = None,
         image: ValidatedImage | None = None,
         generate_pdf: bool = False,
+        concise_mode: bool = False,
         _prevalidated: tuple[list[tuple[str, str]], str, str, bool] | None = None,
     ) -> AsyncIterator[dict]:
         """Transmite la respuesta token a token como eventos Server-Sent Events (SSE).
@@ -2580,12 +2591,18 @@ class RAGService:
                 strict_mode=resolved_strict,
                 verification_hint=verification_hint,
                 has_history=bool(history),
+                concise_mode=concise_mode,
             )
         elif history:
             prompt_template = CONVERSATIONAL_PROMPT
         else:
             prompt_template = PROMPT
 
+        stream_llm = (
+            self._with_max_tokens(active_llm, self.settings.concise_max_output_tokens)
+            if concise_mode
+            else active_llm
+        )
         chain_input: dict[str, Any] = {"context": context, "question": effective_question}
         if history:
             chain_input["history"] = format_history(history)
@@ -2599,13 +2616,13 @@ class RAGService:
                 mm_messages = build_multimodal_rag_messages(
                     prompt_template, chain_input, image_data_uri
                 )
-                async for chunk in active_llm.astream(mm_messages):
+                async for chunk in stream_llm.astream(mm_messages):
                     content = chunk.content if hasattr(chunk, "content") else str(chunk)
                     if content:
                         full_text.append(content)
                         yield {"event": "token", "data": {"token": content}}
             else:
-                chain = prompt_template | active_llm
+                chain = prompt_template | stream_llm
                 async for chunk in chain.astream(chain_input):
                     content = chunk.content if hasattr(chunk, "content") else str(chunk)
                     if content:
