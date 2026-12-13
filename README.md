@@ -24,6 +24,7 @@ Asistente RAG para documentación técnica (`.md`, `.txt`, `.pdf`) con aislamien
 ```powershell
 # 1. Instalar dependencias y preparar entorno
 uv sync
+uv run playwright install chromium
 copy .env.example .env
 
 # 2. (Opcional) Cargar documentos de demostración iniciales

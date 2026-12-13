@@ -2024,7 +2024,10 @@ class RAGService:
                 )
                 if is_empty_kb and wants_pdf and not resolved_strict:
                     if can_mcp:
-                        yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
+                        yield {
+                            "event": "status",
+                            "data": {"message": "Generando circuito con MCP..."},
+                        }
                         _, mcp_attachments, _ = await self._arun_mcp_step(
                             effective_question, conversation_id, active_llm, history=history
                         )
@@ -2039,7 +2042,9 @@ class RAGService:
                     yield {"event": "status", "data": {"message": "Compilando PDF..."}}
                     clean_md = strip_citation_markers(raw_md)
                     title = extract_document_title(clean_md, fallback=display_question)
-                    embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
+                    embedded = self._attachments_to_embedded_images(
+                        conversation_id, mcp_attachments
+                    )
                     pdf_bytes = await self.pdf_generator.compile_markdown_to_pdf(
                         clean_md, title, embedded_images=embedded
                     )
@@ -2255,7 +2260,10 @@ class RAGService:
 
                 if wants_pdf and not resolved_strict:
                     if can_mcp:
-                        yield {"event": "status", "data": {"message": "Generando circuito con MCP..."}}
+                        yield {
+                            "event": "status",
+                            "data": {"message": "Generando circuito con MCP..."},
+                        }
                         _, mcp_attachments, _ = await self._arun_mcp_step(
                             effective_question, conversation_id, active_llm, history=history
                         )
@@ -2270,7 +2278,9 @@ class RAGService:
                     yield {"event": "status", "data": {"message": "Compilando PDF..."}}
                     clean_md = strip_citation_markers(raw_md)
                     title = extract_document_title(clean_md, fallback=display_question)
-                    embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
+                    embedded = self._attachments_to_embedded_images(
+                        conversation_id, mcp_attachments
+                    )
                     pdf_bytes = await self.pdf_generator.compile_markdown_to_pdf(
                         clean_md, title, embedded_images=embedded
                     )

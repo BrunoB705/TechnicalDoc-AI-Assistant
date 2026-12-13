@@ -12,7 +12,7 @@ from app.exceptions import PDFGenerationError
 
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
-# Captura bloques de código fenced, código inline y expresiones LaTeX para no alterar índices ahí dentro.
+# Captura bloques de código fenced, código inline y LaTeX para no alterar índices ahí dentro.
 _PROTECTED_SEGMENT_RE = re.compile(
     r"(```[\s\S]*?```|`[^`\n]+`|\$\$[\s\S]*?\$\$|\$[^$\n]+\$)"
 )
@@ -273,7 +273,8 @@ class PDFGenerator:
             msg = str(exc)
             if "Executable doesn't exist" in msg or "playwright install" in msg:
                 raise PDFGenerationError(
-                    "Falta instalar Chromium para generar PDFs. Ejecutá: uv run playwright install chromium"
+                    "Falta instalar Chromium para generar PDFs. "
+                    "Ejecutá: uv run playwright install chromium"
                 ) from exc
             raise PDFGenerationError(f"No se pudo generar el PDF: {msg}") from exc
 

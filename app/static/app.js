@@ -5,6 +5,7 @@ const messagesEl = $("messages");
 const form = $("ask-form");
 const questionEl = $("question");
 const askBtn = $("ask-btn");
+const generatePdfBtn = $("generate-pdf-btn");
 const downloadBtn = $("download-btn");
 const kbSelect = $("kb-select");
 
@@ -603,6 +604,25 @@ function renderMessageAttachments(container, attachments) {
   const attBox = el("div", "msg-attachments");
   for (const att of attachments) {
     if (!att?.url) continue;
+    if (att.mime_type === "application/pdf") {
+      const card = el("div", "pdf-attachment-card");
+      card.appendChild(el("span", "pdf-attachment-badge", "PDF"));
+      const info = el("div", "pdf-attachment-info");
+      info.appendChild(el("span", "pdf-attachment-name", att.filename || "documento.pdf"));
+      card.appendChild(info);
+      const actions = el("div", "pdf-attachment-actions");
+      const openLink = el("a", "pdf-attachment-link", "Abrir");
+      openLink.href = att.url;
+      openLink.target = "_blank";
+      openLink.rel = "noopener";
+      const dlLink = el("a", "pdf-attachment-link primary", "Descargar");
+      dlLink.href = att.url.startsWith("data:") ? att.url : `${att.url}?download=true`;
+      dlLink.download = att.filename || "documento.pdf";
+      actions.append(openLink, dlLink);
+      card.appendChild(actions);
+      attBox.appendChild(card);
+      continue;
+    }
     const thumb = document.createElement("img");
     thumb.className = "msg-thumb";
     thumb.src = att.url;
@@ -654,10 +674,17 @@ async function readSSE(response, onEvent) {
   }
 }
 
-async function ask(question, topK, imageAttachment = null) {
+async function ask(question, topK, imageAttachment = null, options = {}) {
+  const generatePdf = Boolean(options.generatePdf);
   const msgId = `m${++counter}`;
   const bubble = el("div", "msg bot");
-  const textEl = el("div", "msg-text streaming", imageAttachment ? "Analizando imagen..." : "");
+  const textEl = el(
+    "div",
+    "msg-text streaming",
+    generatePdf
+      ? "Generando documento PDF..."
+      : (imageAttachment ? "Analizando imagen..." : "Buscando en apuntes...")
+  );
   const extra = el("div");
   bubble.append(textEl, extra);
   messagesEl.appendChild(bubble);
@@ -709,6 +736,7 @@ async function ask(question, topK, imageAttachment = null) {
       pedagogical_mode: selectedPedagogicalMode,
       strict_mode: isStrictMode,
       llm_profile: selectedLlmProfile,
+      generate_pdf: generatePdf,
     };
     if (topK) body.top_k = topK;
     if (activeConversationId) body.conversation_id = activeConversationId;
@@ -811,8 +839,7 @@ async function ask(question, topK, imageAttachment = null) {
   scrollDown();
 }
 
-form.addEventListener("submit", async (ev) => {
-  ev.preventDefault();
+async function submitQuestion({ generatePdf = false } = {}) {
   const question = questionEl.value.trim();
   const imageToSend = pendingImage;
   if (question.length < 3 && !imageToSend) return;
@@ -820,6 +847,7 @@ form.addEventListener("submit", async (ev) => {
   questionEl.value = "";
   clearPendingImage();
   askBtn.disabled = true;
+  if (generatePdfBtn) generatePdfBtn.disabled = true;
   if (downloadBtn) downloadBtn.disabled = true;
   const localAttachments = imageToSend
     ? [{ url: imageToSend.previewUrl, filename: imageToSend.filename }]
@@ -829,10 +857,20 @@ form.addEventListener("submit", async (ev) => {
     role: "user",
     content: question || "[Imagen adjunta]",
   });
-  await ask(question, Number.isInteger(k) ? k : null, imageToSend);
+  await ask(question, Number.isInteger(k) ? k : null, imageToSend, { generatePdf });
   askBtn.disabled = false;
+  if (generatePdfBtn) generatePdfBtn.disabled = false;
   if (downloadBtn) downloadBtn.disabled = currentConversationMessages.length === 0;
   questionEl.focus();
+}
+
+form.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  await submitQuestion({ generatePdf: false });
+});
+
+generatePdfBtn?.addEventListener("click", async () => {
+  await submitQuestion({ generatePdf: true });
 });
 
 downloadBtn?.addEventListener("click", () => {
@@ -1297,3 +1335,36 @@ document.querySelectorAll(".llm-chip").forEach((btn) => {
 });
 
 syncImageControlsWithProfile();
+
+// Selector de tema dual: Atelier Paper (claro) / Espresso Study (oscuro)
+function applyTheme(theme) {
+  const normalized = theme === "espresso" ? "espresso" : "atelier";
+  document.documentElement.setAttribute("data-theme", normalized);
+  const meta = $("meta-theme-color");
+  if (meta) {
+    meta.setAttribute("content", normalized === "espresso" ? "#151210" : "#f6f3ec");
+  }
+  const label = $("theme-toggle-label");
+  if (label) {
+    label.textContent = normalized === "espresso" ? "Atelier" : "Espresso";
+  }
+  const btn = $("theme-toggle-btn");
+  if (btn) {
+    btn.setAttribute(
+      "title",
+      normalized === "espresso"
+        ? "Cambiar a tema claro (Atelier Paper)"
+        : "Cambiar a tema oscuro (Espresso Study)"
+    );
+  }
+  try {
+    localStorage.setItem("td-theme", normalized);
+  } catch (_) {}
+}
+
+applyTheme(document.documentElement.getAttribute("data-theme") || "atelier");
+
+$("theme-toggle-btn")?.addEventListener("click", () => {
+  const current = document.documentElement.getAttribute("data-theme");
+  applyTheme(current === "espresso" ? "atelier" : "espresso");
+});

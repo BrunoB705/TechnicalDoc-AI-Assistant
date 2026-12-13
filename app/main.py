@@ -10,15 +10,14 @@ from app.api.routes import conversations, documents, health, knowledge_bases, qu
 from app.config import get_settings
 from app.dependencies import get_mcp_manager, get_shared_embeddings
 from app.exceptions import (
+    ChatFileNotFoundError,
     ConversationNotFoundError,
     DocumentNotFoundError,
     DocumentTooLargeError,
     DuplicateDocumentError,
     DuplicateKnowledgeBaseError,
     EmptyIndexError,
-    ChatFileNotFoundError,
     ImageNotFoundError,
-    PDFGenerationError,
     ImageTooLargeError,
     InvalidConversationError,
     InvalidDocumentError,
@@ -26,6 +25,7 @@ from app.exceptions import (
     InvalidKnowledgeBaseError,
     KnowledgeBaseNotFoundError,
     LLMUnavailableError,
+    PDFGenerationError,
     RateLimitExceededError,
     ReadOnlyModeError,
     VisionNotSupportedError,

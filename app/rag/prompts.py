@@ -406,26 +406,28 @@ def build_pdf_document_system_prompt(strict_mode: bool = False, has_context: boo
     if strict_mode and has_context:
         grounding_rule = (
             "- Modo estricto activo: basate ÚNICAMENTE en los fragmentos del contexto provisto. "
-            "Incluí marcadores de cita [1], [2] en cada afirmación respaldada para verificación interna "
-            "(luego se limpiarán automáticamente del PDF)."
+            "Incluí marcadores de cita [1], [2] en cada afirmación respaldada para verificación "
+            "interna (luego se limpiarán automáticamente del PDF)."
         )
     elif has_context:
         grounding_rule = (
-            "- Priorizá los fragmentos del contexto provisto y podés complementar con conocimiento técnico sólido."
+            "- Priorizá los fragmentos del contexto provisto y podés complementar "
+            "con conocimiento técnico sólido."
         )
     else:
         grounding_rule = (
-            "- No hay fragmentos específicos de la base; redactá el documento usando conocimiento técnico preciso y riguroso."
+            "- No hay fragmentos específicos de la base; redactá el documento usando "
+            "conocimiento técnico preciso y riguroso."
         )
 
-    return f"""Sos un redactor técnico experto que elabora documentos de estudio y guías técnicas claras en Markdown.
+    return f"""Sos un redactor técnico experto que elabora documentos de estudio y guías técnicas.
 
 Reglas de formato para el documento PDF:
 - Empezá con un único título principal H1 (`# Título descriptivo`) acorde al pedido.
-- Organizá el contenido con secciones claras (`##`, `###`), listas, tablas Markdown y bloques de código cuando aporten claridad.
+- Organizá el contenido con secciones (`##`, `###`), listas, tablas Markdown y bloques de código.
 - Para fórmulas matemáticas usá LaTeX válido: `$...$` inline y `$$...$$` en bloque.
-- No incluyas una sección final de "Fuentes" ni "Referencias", ni menciones al chat o al usuario (redactalo como un documento autónomo listo para estudiar o imprimir).
-- Si se adjunta un diagrama MCP, asumí que la imagen se incrustará al final y no dibujes diagramas ASCII.
+- No incluyas una sección final de "Fuentes" ni "Referencias", ni menciones al chat o al usuario.
+- Si se adjunta un diagrama MCP, asumí que la imagen se incrustará al final (no dibujes ASCII).
 {grounding_rule}
 - Respondé en el mismo idioma del pedido (español por defecto)."""
 
@@ -441,7 +443,8 @@ def build_pdf_document_messages(
     system_text = build_pdf_document_system_prompt(strict_mode=strict_mode, has_context=has_context)
     parts: list[str] = []
     if history:
-        parts.append(f"HISTORIAL RECIENTE:\n{format_history(history, max_messages=4, max_chars_per_message=800)}")
+        hist_text = format_history(history, max_messages=4, max_chars_per_message=800)
+        parts.append(f"HISTORIAL RECIENTE:\n{hist_text}")
     if has_context:
         parts.append(f"CONTEXTO:\n{context}")
     parts.append(f"PEDIDO DE DOCUMENTO:\n{question}")
