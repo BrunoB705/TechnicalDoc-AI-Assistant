@@ -1121,9 +1121,9 @@ loadConversations();
 questionEl.focus();
 
 // Controles del Modo Pedagógico y Modo Estricto
-document.querySelectorAll(".mode-chip").forEach((btn) => {
+document.querySelectorAll(".mode-chip[data-mode]").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".mode-chip").forEach((b) => {
+    document.querySelectorAll(".mode-chip[data-mode]").forEach((b) => {
       b.classList.remove("active");
       b.setAttribute("aria-checked", "false");
     });
