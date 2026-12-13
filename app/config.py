@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     default_llm_profile: Literal["local", "opencode"] = "local"
     llm_timeout: float = 120.0  # segundos
     max_output_tokens: int = 1024
+    pdf_max_output_tokens: int = 4096
 
     embedding_model: str = "intfloat/multilingual-e5-small"
     chroma_dir: Path = Path("data/chroma")
@@ -28,6 +29,7 @@ class Settings(BaseSettings):
     docs_dir: Path = Path("data/docs")
     catalog_path: Path = Path("data/catalog.sqlite3")
     chat_images_dir: Path = Path("data/chat_images")
+    chat_files_dir: Path = Path("data/chat_files")
     default_kb_id: str = "general"
     max_upload_mb: int = 20
     max_chat_image_mb: int = 4
@@ -40,6 +42,8 @@ class Settings(BaseSettings):
     top_k: int = 4
     min_relevance: float = 0.80  # calibrado empíricamente para intfloat/multilingual-e5-small
     enable_step_back: bool = True
+    step_back_mode: Literal["fallback", "always"] = "fallback"
+    warmup_embeddings: bool = True
     enable_professor: bool = True
     default_pedagogical_mode: Literal["auto", "explain", "solve", "hint", "check"] = "auto"
     default_strict_mode: bool = False

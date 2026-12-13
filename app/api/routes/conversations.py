@@ -100,3 +100,23 @@ def get_conversation_image(
         media_type=media_type,
         headers={"Cache-Control": "private, max-age=86400"},
     )
+
+
+@router.get(
+    "/{conversation_id}/files/{file_id}",
+    responses={404: _ERRORS[404]},
+)
+def get_conversation_file(
+    conversation_id: str,
+    file_id: str,
+    download: bool = False,
+    service: ConversationService = Depends(get_conversation_service),
+) -> FileResponse:
+    path = service.get_pdf_file(conversation_id, file_id)
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        filename=f"{file_id}.pdf",
+        content_disposition_type="attachment" if download else "inline",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )

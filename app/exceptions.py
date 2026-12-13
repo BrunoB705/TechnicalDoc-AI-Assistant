@@ -68,3 +68,11 @@ class VisionNotSupportedError(RAGError):
 
 class ImageNotFoundError(RAGError):
     """La imagen solicitada no existe."""
+
+
+class ChatFileNotFoundError(RAGError):
+    """El archivo adjunto solicitado no existe."""
+
+
+class PDFGenerationError(RAGError):
+    """Error al compilar o generar el documento PDF."""

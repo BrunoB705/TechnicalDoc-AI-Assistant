@@ -1,12 +1,14 @@
+import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import conversations, documents, health, knowledge_bases, query, ui
-from app.dependencies import get_mcp_manager
+from app.config import get_settings
+from app.dependencies import get_mcp_manager, get_shared_embeddings
 from app.exceptions import (
     ConversationNotFoundError,
     DocumentNotFoundError,
@@ -14,7 +16,9 @@ from app.exceptions import (
     DuplicateDocumentError,
     DuplicateKnowledgeBaseError,
     EmptyIndexError,
+    ChatFileNotFoundError,
     ImageNotFoundError,
+    PDFGenerationError,
     ImageTooLargeError,
     InvalidConversationError,
     InvalidDocumentError,
@@ -28,13 +32,30 @@ from app.exceptions import (
 )
 
 
+def _warmup_embeddings_sync() -> None:
+    try:
+        emb = get_shared_embeddings()
+        warmup = getattr(emb, "warmup", None)
+        if callable(warmup):
+            warmup()
+    except Exception as exc:
+        logging.getLogger("rag").warning("Embeddings warmup falló: %s", type(exc).__name__)
+
+
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
     mcp_mgr = get_mcp_manager()
     await mcp_mgr.start()
+    warmup_task: asyncio.Task[None] | None = None
+    if get_settings().warmup_embeddings:
+        warmup_task = asyncio.create_task(asyncio.to_thread(_warmup_embeddings_sync))
     try:
         yield
     finally:
+        if warmup_task is not None and not warmup_task.done():
+            warmup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await warmup_task
         await mcp_mgr.close()
 
 
@@ -79,6 +100,8 @@ def create_app() -> FastAPI:
     _register(ImageTooLargeError, 413, "image_too_large")
     _register(VisionNotSupportedError, 422, "vision_not_supported")
     _register(ImageNotFoundError, 404, "image_not_found")
+    _register(ChatFileNotFoundError, 404, "chat_file_not_found")
+    _register(PDFGenerationError, 503, "pdf_generation_failed")
 
     return app
 

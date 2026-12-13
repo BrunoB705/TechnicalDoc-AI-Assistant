@@ -6,6 +6,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from app.config import Settings
+from app.conversations.files import (
+    delete_conversation_files,
+    resolve_chat_pdf_path,
+)
 from app.conversations.images import (
     EXT_TO_MIME,
     delete_conversation_images,
@@ -251,6 +255,7 @@ class ConversationService:
             conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
             conn.commit()
         delete_conversation_images(self._settings.chat_images_dir, conversation_id)
+        delete_conversation_files(self._settings.chat_files_dir, conversation_id)
 
     def get_image_file(self, conversation_id: str, image_id: str) -> tuple[Path, str]:
         with self._connect() as conn:
@@ -263,6 +268,16 @@ class ConversationService:
         path = resolve_chat_image_path(self._settings.chat_images_dir, conversation_id, image_id)
         ext = path.suffix.lstrip(".").lower()
         return path, EXT_TO_MIME.get(ext, "application/octet-stream")
+
+    def get_pdf_file(self, conversation_id: str, file_id: str) -> Path:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM conversations WHERE id = ?",
+                (conversation_id,),
+            ).fetchone()
+            if not row:
+                raise ConversationNotFoundError(f"No existe la conversación '{conversation_id}'.")
+        return resolve_chat_pdf_path(self._settings.chat_files_dir, conversation_id, file_id)
 
     def record_turn(
         self,
