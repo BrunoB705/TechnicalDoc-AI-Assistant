@@ -7,6 +7,12 @@ import random
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
+
+from app.rag.prompts import (
+    build_exercise_generation_messages,
+    build_exercise_solve_messages,
+)
 
 MAX_EXERCISES_PER_BATCH = 10
 DEFAULT_GUIDE_COUNT = 3
@@ -207,3 +213,201 @@ def format_exercises_pdf(exercises: list[GeneratedExercise], title: str) -> str:
         + "## Soluciones\n\n"
         + "\n\n".join(soluciones)
     )
+
+
+def _msg_to_text(msg: Any) -> str:
+    content = getattr(msg, "content", msg)
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [
+            p.get("text", "") if isinstance(p, dict) else str(p)
+            for p in content
+        ]
+        return "".join(parts).strip()
+    return str(content).strip()
+
+
+def extract_previous_statements(history: list[tuple[str, str]] | None) -> list[str]:
+    """Extrae enunciados previos generados en la conversación para evitar repetirlos."""
+    if not history:
+        return []
+    statements: list[str] = []
+    for role, content in history:
+        if role != "assistant" or not content:
+            continue
+        # Quitar bloques <details>...</details> para quedarnos con los enunciados
+        without_solutions = re.sub(
+            r"<details\b[\s\S]*?</details>", "", content, flags=re.IGNORECASE
+        )
+        for chunk in re.split(r"\n---\n|###\s+", without_solutions):
+            cleaned = chunk.strip()
+            if len(cleaned) >= 25:
+                statements.append(cleaned[:350])
+    return statements
+
+
+def generate_exercises_pipeline(
+    question: str,
+    context: str,
+    llm: Any,
+    *,
+    vector_score_fn: Callable[[str], float] | None = None,
+    tool_solver_fn: Callable[[str], str | None] | None = None,
+    previous_statements: list[str] | None = None,
+    concise_mode: bool = False,
+    threshold: float = DEFAULT_DEDUP_THRESHOLD,
+    max_retries: int = MAX_DEDUP_RETRIES,
+    rng: random.Random | None = None,
+) -> list[GeneratedExercise]:
+    """Pipeline híbrido síncrono: genera enunciados, filtra calcos y resuelve cada ítem."""
+    count = extract_requested_count(question)
+    r = rng or random.Random()
+    seeds = build_variation_seeds(count, rng=r)
+    seen = list(previous_statements or [])
+
+    gen_msgs = build_exercise_generation_messages(
+        question=question,
+        context=context,
+        count=count,
+        seeds=seeds,
+        previous_statements=seen,
+    )
+    raw_batch = _msg_to_text(llm.invoke(gen_msgs))
+    candidates = parse_generated_exercises(raw_batch)[:count]
+
+    if not candidates:
+        retry_seeds = build_variation_seeds(count, rng=r)
+        retry_msgs = build_exercise_generation_messages(
+            question=question,
+            context=context,
+            count=count,
+            seeds=retry_seeds,
+            previous_statements=seen,
+        )
+        candidates = parse_generated_exercises(_msg_to_text(llm.invoke(retry_msgs)))[:count]
+
+    approved: list[GeneratedExercise] = []
+    for candidate in candidates:
+        current = candidate
+        for _ in range(max_retries):
+            if not is_duplicate_exercise(
+                current.statement,
+                vector_score_fn=vector_score_fn,
+                seen_statements=seen,
+                threshold=threshold,
+            ):
+                break
+            new_seed = build_variation_seeds(1, rng=r)
+            regen_msgs = build_exercise_generation_messages(
+                question=question,
+                context=context,
+                count=1,
+                seeds=new_seed,
+                previous_statements=seen,
+                rejected_statement=current.statement,
+            )
+            regen_items = parse_generated_exercises(_msg_to_text(llm.invoke(regen_msgs)))
+            if regen_items:
+                current = regen_items[0]
+            else:
+                break
+
+        seen.append(current.statement)
+        approved.append(current)
+
+    for ex in approved:
+        tool_out = tool_solver_fn(ex.statement) if tool_solver_fn else None
+        solve_msgs = build_exercise_solve_messages(
+            statement=ex.statement,
+            context=context,
+            tool_output=tool_out,
+            concise_mode=concise_mode,
+        )
+        ex.solution = _msg_to_text(llm.invoke(solve_msgs))
+
+    return approved
+
+
+async def agenerate_exercises_pipeline(
+    question: str,
+    context: str,
+    llm: Any,
+    *,
+    vector_score_fn: Callable[[str], float] | None = None,
+    tool_solver_fn: Callable[[str], str | None] | None = None,
+    previous_statements: list[str] | None = None,
+    concise_mode: bool = False,
+    threshold: float = DEFAULT_DEDUP_THRESHOLD,
+    max_retries: int = MAX_DEDUP_RETRIES,
+    rng: random.Random | None = None,
+) -> list[GeneratedExercise]:
+    """Pipeline híbrido asíncrono: genera enunciados, filtra calcos y resuelve cada ítem."""
+    count = extract_requested_count(question)
+    r = rng or random.Random()
+    seeds = build_variation_seeds(count, rng=r)
+    seen = list(previous_statements or [])
+
+    gen_msgs = build_exercise_generation_messages(
+        question=question,
+        context=context,
+        count=count,
+        seeds=seeds,
+        previous_statements=seen,
+    )
+    raw_batch = _msg_to_text(await llm.ainvoke(gen_msgs))
+    candidates = parse_generated_exercises(raw_batch)[:count]
+
+    if not candidates:
+        retry_seeds = build_variation_seeds(count, rng=r)
+        retry_msgs = build_exercise_generation_messages(
+            question=question,
+            context=context,
+            count=count,
+            seeds=retry_seeds,
+            previous_statements=seen,
+        )
+        candidates = parse_generated_exercises(_msg_to_text(await llm.ainvoke(retry_msgs)))[:count]
+
+    approved: list[GeneratedExercise] = []
+    for candidate in candidates:
+        current = candidate
+        for _ in range(max_retries):
+            if not is_duplicate_exercise(
+                current.statement,
+                vector_score_fn=vector_score_fn,
+                seen_statements=seen,
+                threshold=threshold,
+            ):
+                break
+            new_seed = build_variation_seeds(1, rng=r)
+            regen_msgs = build_exercise_generation_messages(
+                question=question,
+                context=context,
+                count=1,
+                seeds=new_seed,
+                previous_statements=seen,
+                rejected_statement=current.statement,
+            )
+            regen_items = parse_generated_exercises(
+                _msg_to_text(await llm.ainvoke(regen_msgs))
+            )
+            if regen_items:
+                current = regen_items[0]
+            else:
+                break
+
+        seen.append(current.statement)
+        approved.append(current)
+
+    for ex in approved:
+        tool_out = tool_solver_fn(ex.statement) if tool_solver_fn else None
+        solve_msgs = build_exercise_solve_messages(
+            statement=ex.statement,
+            context=context,
+            tool_output=tool_out,
+            concise_mode=concise_mode,
+        )
+        ex.solution = _msg_to_text(await llm.ainvoke(solve_msgs))
+
+    return approved

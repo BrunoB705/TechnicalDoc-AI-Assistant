@@ -1,12 +1,17 @@
+import asyncio
+import json
 import random
+from types import SimpleNamespace
 
 from app.api.schemas import QueryRequest
 from app.rag.exercise_generator import (
     GeneratedExercise,
+    agenerate_exercises_pipeline,
     build_variation_seeds,
     extract_requested_count,
     format_exercises_chat,
     format_exercises_pdf,
+    generate_exercises_pipeline,
     is_duplicate_exercise,
     parse_generated_exercises,
 )
@@ -119,4 +124,99 @@ def test_format_exercises_chat_and_pdf():
     assert "## Soluciones" in pdf_md
     assert pdf_md.index("## Enunciados") < pdf_md.index("## Soluciones")
     assert "<details" not in pdf_md
+
+
+class _FakeLLM:
+    def __init__(self, responses: list[str]):
+        self._responses = list(responses)
+        self.calls: list[list] = []
+
+    def invoke(self, messages):
+        self.calls.append(messages)
+        content = self._responses.pop(0) if self._responses else ""
+        return SimpleNamespace(content=content)
+
+    async def ainvoke(self, messages):
+        return self.invoke(messages)
+
+
+def test_generate_exercises_pipeline_regenerates_duplicate_item():
+    dup_json = json.dumps(
+        {
+            "exercises": [
+                {
+                    "title": "Copia KB",
+                    "topic": "IEEE 754",
+                    "statement": "Convertir 101.0 a IEEE 754",
+                }
+            ]
+        }
+    )
+    fresh_json = json.dumps(
+        {
+            "exercises": [
+                {
+                    "title": "Conversión nueva",
+                    "topic": "IEEE 754",
+                    "statement": "Convertir -47.625 a IEEE 754 simple precisión",
+                }
+            ]
+        }
+    )
+    solution_text = "Signo=1, Exponente=132, Mantisa=... [1]"
+
+    llm = _FakeLLM([dup_json, fresh_json, solution_text])
+
+    def fake_score(stmt: str) -> float:
+        return 0.93 if "101.0" in stmt else 0.52
+
+    exercises = generate_exercises_pipeline(
+        question="Generame un ejercicio de IEEE 754",
+        context="[1] Estándar IEEE 754 simple precisión: 1 bit signo, 8 exponente, 23 mantisa.",
+        llm=llm,
+        vector_score_fn=fake_score,
+        previous_statements=[],
+        max_retries=2,
+    )
+
+    assert len(exercises) == 1
+    assert "-47.625" in exercises[0].statement
+    assert "Signo=1" in exercises[0].solution
+
+
+def test_generate_exercises_pipeline_uses_tool_solver_output():
+    fresh_json = json.dumps(
+        {
+            "exercises": [
+                {
+                    "title": "Enteros C2",
+                    "topic": "Complemento a 2",
+                    "statement": "Representá -29 en complemento a 2 de 8 bits.",
+                }
+            ]
+        }
+    )
+    llm = _FakeLLM([fresh_json, "Resultado verificado: 11100011_2 [1]"])
+
+    tool_calls: list[str] = []
+
+    def fake_tool_solver(statement: str) -> str | None:
+        tool_calls.append(statement)
+        return "C2(8 bits) de -29 = 11100011"
+
+    exercises = asyncio.run(
+        agenerate_exercises_pipeline(
+            question="Generame un ejercicio de complemento a 2",
+            context="[1] Complemento a 2 de 8 bits.",
+            llm=llm,
+            vector_score_fn=lambda _s: 0.4,
+            tool_solver_fn=fake_tool_solver,
+        )
+    )
+
+    assert len(exercises) == 1
+    assert len(tool_calls) == 1
+    assert "11100011" in llm.calls[-1][-1].content
+    assert "11100011_2" in exercises[0].solution
+
 
