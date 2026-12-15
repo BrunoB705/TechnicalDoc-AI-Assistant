@@ -432,6 +432,25 @@ details.retrieved {
 }
 details.retrieved summary { cursor: pointer; font-weight: 600; padding: 3px 0; }
 
+details.exercise-solution {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+details.exercise-solution summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--accent);
+  user-select: none;
+}
+details.exercise-solution[open] summary {
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
 /* Composer Shell */
 .composer-shell {
   background: var(--panel);
