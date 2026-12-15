@@ -41,6 +41,13 @@ from app.exceptions import (
 )
 from app.knowledge_bases.service import KnowledgeBaseService
 from app.rag.citations import extract_citations, strip_invalid_citations
+from app.rag.exercise_generator import (
+    agenerate_exercises_pipeline,
+    extract_previous_statements,
+    format_exercises_chat,
+    format_exercises_pdf,
+    generate_exercises_pipeline,
+)
 from app.rag.prompts import (
     CITATION_REMINDER,
     CONDENSE_PROMPT,
@@ -803,6 +810,20 @@ class RAGService:
             question, k=k, filter={"knowledge_base_id": kb_id}
         )
 
+    def _make_exercise_score_fn(self, kb_id: str):
+        def _score(statement: str) -> float:
+            try:
+                found = self.vs.similarity_search_with_relevance_scores(
+                    statement, k=1, filter={"knowledge_base_id": kb_id}
+                )
+            except Exception:
+                return 0.0
+            if not found:
+                return 0.0
+            return float(found[0][1])
+
+        return _score
+
     def _filter_hits(
         self, found: list[tuple[Document, float]], retrieval_ms: int
     ) -> tuple[list[tuple[Document, float]], list[SourceHit], int]:
@@ -1375,8 +1396,13 @@ class RAGService:
             effective_question, resolved_mode, resolved_strict, is_empty_kb
         )
 
-        if is_empty_kb and (image is None or resolved_strict) and not can_mcp and not (
-            wants_pdf and not resolved_strict
+        if is_empty_kb and (
+            resolved_mode == "generate"
+            or (
+                (image is None or resolved_strict)
+                and not can_mcp
+                and not (wants_pdf and not resolved_strict)
+            )
         ):
             msg = f"La base '{kb_name}' no contiene documentos cargados."
             self._log(effective_question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
@@ -1674,6 +1700,100 @@ class RAGService:
         context = format_context(hits)
         image_data_uri = image.data_uri if image is not None else None
         t1 = time.perf_counter()
+        if resolved_mode == "generate":
+            exercises = generate_exercises_pipeline(
+                effective_question,
+                context,
+                active_llm,
+                vector_score_fn=self._make_exercise_score_fn(kb_id),
+                tool_solver_fn=lambda stmt: self._detect_and_run_tools(stmt)[0],
+                previous_statements=extract_previous_statements(history),
+                concise_mode=concise_mode,
+            )
+            generation_ms = int((time.perf_counter() - t1) * 1000)
+            if not exercises:
+                self._log(
+                    effective_question,
+                    retrieval_ms,
+                    generation_ms,
+                    len(retrieved),
+                    0,
+                    "model_refused",
+                    kb_id=kb_id,
+                )
+                result = QueryResult(
+                    None,
+                    False,
+                    retrieved=retrieved,
+                    reason="model_refused",
+                    message=MESSAGES["model_refused"],
+                    knowledge_base_id=kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                )
+                self._save_turn(
+                    conversation_id, display_question, result, kb_id, attachments=attachments
+                )
+                return result
+            if wants_pdf:
+                pdf_title = f"Guía de Ejercicios: {display_question[:60]}".strip()
+                raw_md = format_exercises_pdf(exercises, title=pdf_title)
+                clean_md = strip_citation_markers(raw_md)
+                title = extract_document_title(clean_md, fallback=pdf_title)
+                embedded = self._attachments_to_embedded_images(conversation_id, mcp_attachments)
+                pdf_bytes = self.pdf_generator.compile_markdown_to_pdf_sync(
+                    clean_md, title, embedded_images=embedded
+                )
+                confirmation, pdf_att = self._finalize_pdf_attachment(
+                    pdf_bytes, title, conversation_id
+                )
+                result = QueryResult(
+                    confirmation,
+                    True,
+                    retrieved=retrieved,
+                    knowledge_base_id=kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                    attachments=[pdf_att],
+                )
+                self._save_turn(
+                    conversation_id,
+                    display_question,
+                    result,
+                    kb_id,
+                    attachments=attachments,
+                    assistant_attachments=[pdf_att],
+                )
+                return result
+            chat_md = format_exercises_chat(exercises)
+            valid_ids = set(range(1, len(hits) + 1))
+            cited_ids = [n for n in extract_citations(chat_md) if n in valid_ids]
+            sources = [_to_hit(i, hits[i - 1][0], hits[i - 1][1]) for i in cited_ids]
+            self._log(
+                effective_question,
+                retrieval_ms,
+                generation_ms,
+                len(retrieved),
+                len(sources),
+                "ok",
+                kb_id=kb_id,
+            )
+            result = QueryResult(
+                chat_md,
+                True,
+                sources=sources,
+                retrieved=retrieved,
+                knowledge_base_id=kb_id,
+                conversation_id=conversation_id,
+                pedagogical_mode=resolved_mode,
+                strict_mode=resolved_strict,
+            )
+            self._save_turn(
+                conversation_id, display_question, result, kb_id, attachments=attachments
+            )
+            return result
         if wants_pdf:
             raw_md = self._generate_pdf_markdown(
                 effective_question,
@@ -2031,8 +2151,13 @@ class RAGService:
             effective_question, resolved_mode, resolved_strict, is_empty_kb
         )
 
-        if is_empty_kb and (image is None or resolved_strict) and not can_mcp and not (
-            wants_pdf and not resolved_strict
+        if is_empty_kb and (
+            resolved_mode == "generate"
+            or (
+                (image is None or resolved_strict)
+                and not can_mcp
+                and not (wants_pdf and not resolved_strict)
+            )
         ):
             msg = f"La base '{kb_name}' no contiene documentos cargados."
             self._log(effective_question, 0, 0, 0, 0, "empty_knowledge_base", kb_id=kb_id)
@@ -2491,6 +2616,125 @@ class RAGService:
                     with suppress(Exception):
                         mcp_task.exception()
         context = format_context(hits)
+        if resolved_mode == "generate":
+            try:
+                yield {
+                    "event": "status",
+                    "data": {"message": "Generando ejercicios nuevos y verificando soluciones..."},
+                }
+                exercises = await agenerate_exercises_pipeline(
+                    effective_question,
+                    context,
+                    active_llm,
+                    vector_score_fn=self._make_exercise_score_fn(kb_id),
+                    tool_solver_fn=lambda stmt: self._detect_and_run_tools(stmt)[0],
+                    previous_statements=extract_previous_statements(history),
+                    concise_mode=concise_mode,
+                )
+            except LLMUnavailableError as exc:
+                yield {"event": "error", "data": {"error": "llm_unavailable", "detail": str(exc)}}
+                return
+            if not exercises:
+                empty_gen = QueryResult(
+                    None,
+                    False,
+                    retrieved=retrieved,
+                    reason="model_refused",
+                    message=MESSAGES["model_refused"],
+                    knowledge_base_id=kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                )
+                self._save_turn(
+                    conversation_id, display_question, empty_gen, kb_id, attachments=attachments
+                )
+                yield self._end_event(
+                    "model_refused",
+                    message=MESSAGES["model_refused"],
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                )
+                return
+            if wants_pdf:
+                try:
+                    yield {"event": "status", "data": {"message": "Compilando guía en PDF..."}}
+                    pdf_title = f"Guía de Ejercicios: {display_question[:60]}".strip()
+                    raw_md = format_exercises_pdf(exercises, title=pdf_title)
+                    clean_md = strip_citation_markers(raw_md)
+                    title = extract_document_title(clean_md, fallback=pdf_title)
+                    embedded = self._attachments_to_embedded_images(
+                        conversation_id, mcp_attachments
+                    )
+                    pdf_bytes = await self.pdf_generator.compile_markdown_to_pdf(
+                        clean_md, title, embedded_images=embedded
+                    )
+                except PDFGenerationError as exc:
+                    yield {
+                        "event": "error",
+                        "data": {"error": "pdf_generation_failed", "detail": str(exc)},
+                    }
+                    return
+                confirmation, pdf_att = self._finalize_pdf_attachment(
+                    pdf_bytes, title, conversation_id
+                )
+                pdf_res = QueryResult(
+                    confirmation,
+                    True,
+                    retrieved=retrieved,
+                    knowledge_base_id=kb_id,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                    attachments=[pdf_att],
+                )
+                self._save_turn(
+                    conversation_id,
+                    display_question,
+                    pdf_res,
+                    kb_id,
+                    attachments=attachments,
+                    assistant_attachments=[pdf_att],
+                )
+                yield self._end_event(
+                    None,
+                    answer=confirmation,
+                    conversation_id=conversation_id,
+                    pedagogical_mode=resolved_mode,
+                    strict_mode=resolved_strict,
+                    grounded=True,
+                    attachments=[pdf_att],
+                )
+                return
+            chat_md = format_exercises_chat(exercises)
+            valid_ids = set(range(1, len(hits) + 1))
+            cited_ids = [n for n in extract_citations(chat_md) if n in valid_ids]
+            sources = [_to_hit(i, hits[i - 1][0], hits[i - 1][1]) for i in cited_ids]
+            gen_res = QueryResult(
+                chat_md,
+                True,
+                sources=sources,
+                retrieved=retrieved,
+                knowledge_base_id=kb_id,
+                conversation_id=conversation_id,
+                pedagogical_mode=resolved_mode,
+                strict_mode=resolved_strict,
+            )
+            self._save_turn(
+                conversation_id, display_question, gen_res, kb_id, attachments=attachments
+            )
+            yield {"event": "token", "data": {"delta": chat_md}}
+            yield self._end_event(
+                None,
+                answer=chat_md,
+                sources=sources,
+                conversation_id=conversation_id,
+                pedagogical_mode=resolved_mode,
+                strict_mode=resolved_strict,
+                grounded=True,
+            )
+            return
         if wants_pdf:
             try:
                 yield {"event": "status", "data": {"message": "Redactando documento..."}}
