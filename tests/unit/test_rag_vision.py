@@ -291,3 +291,63 @@ def test_bind_session_headers_strips_non_ascii_from_title(vectorstore, settings)
     title_hdr = bound["extra_headers"]["X-AgentScope-Title"]
     title_hdr.encode("ascii")
     assert "Como se resuelve la representacion?" in title_hdr
+
+
+@pytest.mark.anyio
+async def test_visual_direct_stream_empty_falls_back_to_ainvoke(vectorstore, settings, tmp_path):
+    class EmptyStreamFallbackLLM(FakeVisionLLM):
+        async def astream(self, messages, **_kwargs):
+            # Primera llamada (visual_direct) hace stream vacío
+            if False:
+                yield None
+
+    s = settings.model_copy(
+        update={
+            "default_llm_profile": "opencode",
+            "chat_images_dir": tmp_path / "chat_images",
+        }
+    )
+    kb_svc = KnowledgeBaseService(vectorstore, s)
+    llm = EmptyStreamFallbackLLM(
+        responses=[
+            "Circuito con dos multiplexores.",
+            "El cable de selección S0 está invertido.",
+        ]
+    )
+    svc = RAGService(vectorstore, llm, s, kb_service=kb_svc)
+    events = []
+    async for ev in svc.stream_answer(
+        "¿Qué está mal?", llm_profile="opencode", image=_sample_image()
+    ):
+        events.append(ev)
+
+    end_ev = [e for e in events if e["event"] == "end"][-1]
+    assert end_ev["data"]["grounded"] is True
+    assert "selección S0" in end_ev["data"]["answer"]
+
+
+@pytest.mark.anyio
+async def test_visual_direct_empty_response_returns_ungrounded(vectorstore, settings, tmp_path):
+    class AlwaysEmptyVisionLLM(FakeVisionLLM):
+        async def astream(self, messages, **_kwargs):
+            if False:
+                yield None
+
+    s = settings.model_copy(
+        update={
+            "default_llm_profile": "opencode",
+            "chat_images_dir": tmp_path / "chat_images",
+        }
+    )
+    kb_svc = KnowledgeBaseService(vectorstore, s)
+    llm = AlwaysEmptyVisionLLM(responses=["Circuito MUX.", ""])
+    svc = RAGService(vectorstore, llm, s, kb_service=kb_svc)
+    events = []
+    async for ev in svc.stream_answer(
+        "¿Qué está mal?", llm_profile="opencode", image=_sample_image()
+    ):
+        events.append(ev)
+
+    end_ev = [e for e in events if e["event"] == "end"][-1]
+    assert end_ev["data"]["grounded"] is False
+    assert end_ev["data"]["message"]

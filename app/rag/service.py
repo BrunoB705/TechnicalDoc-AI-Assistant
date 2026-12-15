@@ -223,6 +223,22 @@ class RAGService:
             raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
         return str(msg.content).strip()
 
+    @staticmethod
+    def _coerce_text_content(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for block in content:
+                if isinstance(block, dict):
+                    text = block.get("text")
+                    if text:
+                        parts.append(str(text))
+                elif block is not None:
+                    parts.append(str(block))
+            return "".join(parts)
+        return str(content) if content is not None else ""
+
     def _generate_visual_direct(
         self,
         question: str,
@@ -245,7 +261,7 @@ class RAGService:
         except _LLM_CONNECTION_ERRORS as exc:
             logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
             raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
-        return str(msg.content).strip()
+        return self._coerce_text_content(msg.content).strip()
 
     async def _agenerate_visual_direct(
         self,
@@ -269,7 +285,7 @@ class RAGService:
         except _LLM_CONNECTION_ERRORS as exc:
             logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
             raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
-        return str(msg.content).strip()
+        return self._coerce_text_content(msg.content).strip()
 
     def _bind_session_headers(
         self, llm: BaseChatModel, conversation_id: str | None
@@ -1041,6 +1057,34 @@ class RAGService:
         tool_data: dict[str, Any] | None = None,
     ) -> QueryResult:
         generation_ms = int((time.perf_counter() - t1) * 1000)
+        clean_answer = (answer or "").strip()
+        if not clean_answer:
+            self._log(
+                question,
+                retrieval_ms,
+                generation_ms,
+                len(retrieved),
+                len(hits),
+                "model_refused",
+                0,
+                kb_id=kb_id,
+            )
+            return QueryResult(
+                None,
+                False,
+                sources=[],
+                retrieved=retrieved,
+                reason="model_refused",
+                message=(
+                    "El modelo de visión no devolvió respuesta para la imagen. "
+                    "Verificá el proveedor o reintentá."
+                ),
+                knowledge_base_id=kb_id,
+                conversation_id=conversation_id,
+                pedagogical_mode=pedagogical_mode,
+                strict_mode=strict_mode,
+                verification_data=tool_data,
+            )
         self._log(
             question,
             retrieval_ms,
@@ -1052,7 +1096,7 @@ class RAGService:
             kb_id=kb_id,
         )
         return QueryResult(
-            answer,
+            clean_answer,
             True,
             sources=[],
             retrieved=retrieved,
@@ -2052,10 +2096,18 @@ class RAGService:
         t1 = time.perf_counter()
         try:
             async for chunk in active_llm.astream(msgs):
-                content = chunk.content if hasattr(chunk, "content") else str(chunk)
+                content = self._coerce_text_content(
+                    chunk.content if hasattr(chunk, "content") else chunk
+                )
                 if content:
                     full_text.append(content)
                     yield {"event": "token", "data": {"token": content}}
+            accumulated = "".join(full_text).strip()
+            if not accumulated:
+                fallback_msg = await active_llm.ainvoke(msgs)
+                accumulated = self._coerce_text_content(fallback_msg.content).strip()
+                if accumulated:
+                    yield {"event": "token", "data": {"token": accumulated}}
         except _LLM_CONNECTION_ERRORS as exc:
             logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
             self._log(
@@ -2073,7 +2125,6 @@ class RAGService:
             }
             return
 
-        accumulated = "".join(full_text).strip()
         result = self._build_visual_direct_result(
             accumulated,
             effective_question,
