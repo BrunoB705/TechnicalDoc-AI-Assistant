@@ -16,6 +16,7 @@ class MessageRecord:
     pedagogical_mode: str | None = None
     strict_mode: bool | None = None
     attachments: list[dict] = field(default_factory=list)
+    alternative_answer: str | None = None
     created_at: str = ""
 
 

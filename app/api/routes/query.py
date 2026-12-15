@@ -117,6 +117,48 @@ def query(req: QueryRequest, service: RAGService = Depends(get_rag_service)) -> 
 
 
 @router.post(
+    "/query/fallback",
+    response_model=QueryResponse,
+    dependencies=[Depends(check_rate_limit)],
+    responses={
+        404: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+        429: {"model": ErrorResponse},
+        503: {"model": ErrorResponse},
+    },
+)
+def query_fallback(req: QueryRequest, service: RAGService = Depends(get_rag_service)) -> QueryResponse:
+    start = time.perf_counter()
+    validated_image = _decode_request_image(req, service)
+    result = service.answer_llm_fallback(
+        req.question,
+        knowledge_base_id=req.knowledge_base_id,
+        conversation_id=req.conversation_id,
+        pedagogical_mode=req.pedagogical_mode,
+        strict_mode=req.strict_mode,
+        llm_profile=req.llm_profile,
+        image=validated_image,
+        concise_mode=req.concise_mode,
+    )
+    msg = None if result.grounded else (result.message or MESSAGES.get(result.reason or ""))
+    return QueryResponse(
+        answer=result.answer,
+        grounded=result.grounded,
+        sources=[],
+        retrieved=[],
+        latency_ms=int((time.perf_counter() - start) * 1000),
+        message=msg,
+        reason=result.reason,
+        knowledge_base_id=result.knowledge_base_id,
+        conversation_id=result.conversation_id,
+        pedagogical_mode=result.pedagogical_mode,
+        strict_mode=result.strict_mode,
+        verification_data=result.verification_data,
+        attachments=[],
+    )
+
+
+@router.post(
     "/query/stream",
     dependencies=[Depends(check_rate_limit)],
     responses={

@@ -57,6 +57,7 @@ from app.rag.prompts import (
     PROMPT,
     STEP_BACK_PROMPT,
     build_mcp_direct_messages,
+    build_llm_fallback_messages,
     build_mcp_router_messages,
     build_multimodal_rag_messages,
     build_pdf_document_messages,
@@ -2994,6 +2995,102 @@ class RAGService:
             verification_data=tool_data,
             grounded=result.grounded,
             attachments=mcp_attachments,
+        )
+
+    def answer_llm_fallback(
+        self,
+        question: str,
+        knowledge_base_id: str | None = None,
+        conversation_id: str | None = None,
+        pedagogical_mode: str | None = None,
+        strict_mode: bool | None = None,
+        llm_profile: str | None = None,
+        image: ValidatedImage | None = None,
+        concise_mode: bool = False,
+    ) -> QueryResult:
+        """Genera la respuesta alternativa (opción 2/2) combinando conocimiento del LLM y contexto parcial."""
+        if image is not None:
+            self.validate_vision_profile(llm_profile)
+
+        resolved_mode = (
+            pedagogical_mode
+            if pedagogical_mode is not None
+            else self.settings.default_pedagogical_mode
+        )
+        resolved_strict = (
+            strict_mode if strict_mode is not None else self.settings.default_strict_mode
+        )
+        if resolved_strict:
+            return QueryResult(
+                None,
+                False,
+                reason="strict_mode_blocked",
+                message="La respuesta alternativa con LLM está deshabilitada en Modo Estricto.",
+                knowledge_base_id=knowledge_base_id or "general",
+                conversation_id=conversation_id,
+                pedagogical_mode=resolved_mode,
+                strict_mode=True,
+            )
+
+        resolved_kb, history = self._validate_and_resolve_conv_kb(
+            conversation_id, knowledge_base_id
+        )
+        kb_id, _kb_name, is_empty_kb = self._resolve_kb(resolved_kb)
+        effective_question = (
+            question.strip() or DEFAULT_IMAGE_QUESTION if image is not None else question
+        )
+
+        partial_context: str | None = None
+        if not is_empty_kb:
+            try:
+                raw_hits = self._search_raw(effective_question, k=3, kb_id=kb_id)
+                if raw_hits:
+                    partial_context = format_context(raw_hits)
+            except Exception:
+                partial_context = None
+
+        active_llm = self._bind_session_headers(self._resolve_llm(llm_profile), conversation_id)
+        msgs = build_llm_fallback_messages(
+            question=effective_question,
+            partial_context=partial_context,
+            history=history,
+            mode=resolved_mode,
+            concise_mode=concise_mode,
+            image_data_uri=image.data_uri if image is not None else None,
+        )
+        try:
+            msg = active_llm.invoke(msgs)
+        except _LLM_CONNECTION_ERRORS as exc:
+            logger.warning(json.dumps({"event": "llm_error", "error": type(exc).__name__}))
+            raise LLMUnavailableError(_LLM_UNAVAILABLE_MSG) from exc
+
+        text = self._coerce_text_content(msg.content).strip()
+        if not text:
+            return QueryResult(
+                None,
+                False,
+                reason="model_refused",
+                message="El modelo no devolvió respuesta alternativa.",
+                knowledge_base_id=kb_id,
+                conversation_id=conversation_id,
+                pedagogical_mode=resolved_mode,
+                strict_mode=False,
+            )
+
+        if conversation_id and not self.settings.read_only_mode:
+            try:
+                self.conversation_service.set_latest_alternative_answer(conversation_id, text)
+            except Exception:
+                pass
+
+        return QueryResult(
+            text,
+            True,
+            reason="llm_fallback",
+            knowledge_base_id=kb_id,
+            conversation_id=conversation_id,
+            pedagogical_mode=resolved_mode,
+            strict_mode=False,
         )
 
     @staticmethod

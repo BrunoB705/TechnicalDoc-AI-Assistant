@@ -472,7 +472,91 @@ function startNewChat() {
   questionEl.focus();
 }
 
-function renderHistoricalBotMessage(m) {
+function attachResponseSwitcher(extra, textEl, bubble, msgId, opts) {
+  if (opts.strictMode) return;
+  const kbText = (opts.kbText || "").trim() || "No se encontró evidencia suficiente en la documentación.";
+  let cachedAlt = (opts.altText || "").trim();
+  let activeIndex = 0;
+  let isLoading = false;
+
+  const wrap = el("div", "resp-switcher");
+  const prevBtn = el("button", "resp-switch-btn", "‹");
+  prevBtn.type = "button";
+  prevBtn.title = "Respuesta 1: Solo KB";
+  const label = el("span", "resp-switch-label", "1 / 2 · Solo KB");
+  const nextBtn = el("button", "resp-switch-btn", "›");
+  nextBtn.type = "button";
+  nextBtn.title = "Respuesta 2: Conocimiento del LLM + KB";
+  wrap.append(prevBtn, label, nextBtn);
+
+  const badge = el(
+    "div",
+    "llm-fallback-badge",
+    "🧠 Respuesta asistida por LLM (sin respaldo completo en la KB)"
+  );
+  badge.hidden = true;
+  extra.append(wrap, badge);
+
+  const syncView = () => {
+    if (activeIndex === 0) {
+      bubble.classList.add("warn");
+      textEl.textContent = kbText;
+      label.textContent = "1 / 2 · Solo KB";
+      prevBtn.disabled = true;
+      nextBtn.disabled = isLoading;
+      badge.hidden = true;
+    } else {
+      bubble.classList.remove("warn");
+      renderWithCitations(textEl, cachedAlt, msgId);
+      label.textContent = "2 / 2 · KB + LLM";
+      prevBtn.disabled = isLoading;
+      nextBtn.disabled = true;
+      badge.hidden = false;
+    }
+  };
+
+  prevBtn.addEventListener("click", () => {
+    if (isLoading || activeIndex === 0) return;
+    activeIndex = 0;
+    syncView();
+  });
+
+  nextBtn.addEventListener("click", async () => {
+    if (isLoading || activeIndex === 1) return;
+    if (!cachedAlt) {
+      isLoading = true;
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
+      label.textContent = "Generando con LLM...";
+      try {
+        const resp = await fetch("/query/fallback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(opts.requestPayload),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.grounded || !data.answer) {
+          throw new Error(data.detail || data.message || "No se pudo generar la alternativa.");
+        }
+        cachedAlt = data.answer.trim();
+        activeIndex = 1;
+      } catch (err) {
+        setStatus(err.message || "Error al generar respuesta alternativa.", "warn");
+        activeIndex = 0;
+      } finally {
+        isLoading = false;
+      }
+    } else {
+      activeIndex = 1;
+    }
+    syncView();
+    scrollDown();
+  });
+
+  syncView();
+}
+
+function renderHistoricalBotMessage(m, userQuestion = "") {
   $("empty-hint")?.remove();
   const msgId = `m${++counter}`;
   const bubble = el("div", "msg bot");
@@ -509,6 +593,22 @@ function renderHistoricalBotMessage(m) {
     );
   } else if (m.reason === "mcp_tool") {
     extra.appendChild(el("div", "visual-direct-badge", "⚡ Circuito generado vía MCP"));
+  }
+  if (!m.grounded && !m.strict_mode && userQuestion) {
+    attachResponseSwitcher(extra, textEl, bubble, msgId, {
+      kbText: text || m.message || "No se pudo verificar la respuesta con los documentos.",
+      altText: m.alternative_answer || "",
+      strictMode: Boolean(m.strict_mode),
+      requestPayload: {
+        question: userQuestion,
+        knowledge_base_id: kbId,
+        conversation_id: m.conversation_id || activeConversationId || undefined,
+        pedagogical_mode: m.pedagogical_mode || "auto",
+        strict_mode: false,
+        llm_profile: selectedLlmProfile,
+        concise_mode: isConciseMode,
+      },
+    });
   }
   messagesEl.appendChild(bubble);
 }
@@ -553,7 +653,7 @@ async function selectConversation(convId) {
             content: lastUserQuestion || (attachments.length ? "[Imagen adjunta]" : ""),
           });
         } else if (m.role === "assistant") {
-          renderHistoricalBotMessage(m);
+          renderHistoricalBotMessage(m, lastUserQuestion);
           const botText = (m.content || m.message || "").trim();
           currentConversationMessages.push({ role: "bot", content: botText });
           if (m.grounded && m.content) {
@@ -827,6 +927,23 @@ async function ask(question, topK, imageAttachment = null, options = {}) {
         }
         if (data.verification_data && Object.keys(data.verification_data).length > 0) {
           extra.appendChild(el("div", "verification-badge", "✓ Cálculo verificado"));
+        }
+        if (!data.grounded && !data.strict_mode) {
+          attachResponseSwitcher(extra, textEl, bubble, msgId, {
+            kbText: botText,
+            altText: "",
+            strictMode: Boolean(data.strict_mode),
+            requestPayload: {
+              question: body.question,
+              knowledge_base_id: kbSnapshot,
+              conversation_id: activeConversationId || undefined,
+              pedagogical_mode: body.pedagogical_mode,
+              strict_mode: false,
+              llm_profile: body.llm_profile,
+              image: body.image,
+              concise_mode: body.concise_mode,
+            },
+          });
         }
       } else if (event === "error") {
         bubble.classList.add(data.reason ? "warn" : "error");

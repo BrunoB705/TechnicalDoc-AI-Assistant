@@ -156,6 +156,7 @@ class MessageResponse(BaseModel):
     pedagogical_mode: str | None = None
     strict_mode: bool | None = None
     attachments: list[MessageAttachment] = []
+    alternative_answer: str | None = None
     created_at: str
 
 

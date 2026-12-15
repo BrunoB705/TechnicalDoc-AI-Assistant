@@ -570,3 +570,56 @@ Reglas:
     if tool_output:
         parts.append(f"VERIFICACIÓN DETERMINISTA (herramientas):\n{tool_output}")
     return [SystemMessage(content=system_text), HumanMessage(content="\n\n".join(parts))]
+
+
+def build_llm_fallback_messages(
+    question: str,
+    partial_context: str | None = None,
+    history: list[tuple[str, str]] | None = None,
+    mode: str = "auto",
+    concise_mode: bool = False,
+    image_data_uri: str | None = None,
+) -> list[BaseMessage]:
+    """Construye los mensajes para la respuesta alternativa (conocimiento general + contexto parcial)."""
+    selected_mode_rule = _PEDAGOGICAL_MODE_INSTRUCTIONS.get(
+        mode.lower(), _PEDAGOGICAL_MODE_INSTRUCTIONS["auto"]
+    )
+    concise_rule = (
+        "\n- MODO CONCISO: sé directo y breve, sin introducciones ni relleno."
+        if concise_mode
+        else ""
+    )
+    system_text = f"""Sos el Profesor, un tutor técnico experto.
+El usuario eligió ver la respuesta alternativa asistida por conocimiento general del LLM porque \
+la base de conocimiento (KB) no tuvo respaldo suficiente o estaba vacía.
+
+{selected_mode_rule}
+
+Reglas:
+- Si se provee CONTEXTO PARCIAL de la KB, aprovechalo como apoyo sin contradecirlo.
+- Completá la respuesta usando tu conocimiento técnico sólido y riguroso.
+- No inventes citas [1], [2] si no provienen explícitamente del CONTEXTO PARCIAL.
+- Para fórmulas matemáticas usá Markdown/LaTeX: $$...$$ en bloque y $...$ inline.{concise_rule}
+- Respondé en el mismo idioma de la pregunta."""
+
+    parts: list[str] = []
+    if history:
+        parts.append(
+            f"HISTORIAL DE CONVERSACIÓN:\n{format_history(history, max_messages=6, max_chars_per_message=800)}"
+        )
+    if partial_context and partial_context.strip():
+        parts.append(f"CONTEXTO PARCIAL DE LA KB:\n{partial_context}")
+    parts.append(f"PREGUNTA: {question}")
+    text_body = "\n\n".join(parts)
+
+    if image_data_uri:
+        return [
+            SystemMessage(content=system_text),
+            HumanMessage(
+                content=[
+                    {"type": "text", "text": text_body},
+                    {"type": "image_url", "image_url": {"url": image_data_uri}},
+                ]
+            ),
+        ]
+    return [SystemMessage(content=system_text), HumanMessage(content=text_body)]

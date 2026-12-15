@@ -451,6 +451,44 @@ details.exercise-solution[open] summary {
   border-bottom: 1px solid var(--border);
 }
 
+.resp-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-alt);
+  font-size: 12px;
+}
+.resp-switch-btn {
+  background: transparent;
+  border: none;
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+  border-radius: 6px;
+}
+.resp-switch-btn:hover:not(:disabled) {
+  background: var(--border);
+}
+.resp-switch-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.resp-switch-label {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.llm-fallback-badge {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
 /* Composer Shell */
 .composer-shell {
   background: var(--panel);

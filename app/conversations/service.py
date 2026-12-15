@@ -89,6 +89,10 @@ class ConversationService:
                 conn.execute(
                     "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "alternative_answer" not in columns:
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN alternative_answer TEXT DEFAULT NULL"
+                )
             conn.commit()
 
     def _check_writable(self) -> None:
@@ -169,7 +173,8 @@ class ConversationService:
                 """
                 SELECT id, conversation_id, role, content, grounded, reason, message,
                        sources_json, retrieved_json, knowledge_base_id,
-                       pedagogical_mode, strict_mode, attachments_json, created_at
+                       pedagogical_mode, strict_mode, attachments_json,
+                       alternative_answer, created_at
                 FROM messages
                 WHERE conversation_id = ?
                 ORDER BY id ASC
@@ -192,6 +197,7 @@ class ConversationService:
                 pedagogical_mode=m["pedagogical_mode"],
                 strict_mode=bool(m["strict_mode"]) if m["strict_mode"] is not None else None,
                 attachments=json.loads(m["attachments_json"]) if m["attachments_json"] else [],
+                alternative_answer=m["alternative_answer"],
                 created_at=m["created_at"],
             )
             for m in msg_rows
@@ -206,6 +212,31 @@ class ConversationService:
             message_count=len(messages),
             messages=messages,
         )
+
+    def set_latest_alternative_answer(
+        self, conversation_id: str, alternative_answer: str
+    ) -> None:
+        """Guarda la respuesta alternativa del LLM en el último mensaje del asistente."""
+        self._check_writable()
+        clean = (alternative_answer or "").strip()
+        if not clean:
+            return
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id FROM messages
+                WHERE conversation_id = ? AND role = 'assistant'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (conversation_id,),
+            ).fetchone()
+            if row is None:
+                return
+            conn.execute(
+                "UPDATE messages SET alternative_answer = ? WHERE id = ?",
+                (clean, row["id"]),
+            )
+            conn.commit()
 
     def rename_conversation(self, conversation_id: str, title: str) -> ConversationSummary:
         self._check_writable()
