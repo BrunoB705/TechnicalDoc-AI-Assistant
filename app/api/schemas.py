@@ -14,9 +14,13 @@ class QueryRequest(BaseModel):
     top_k: int | None = Field(default=None, ge=1, le=10)
     knowledge_base_id: str | None = Field(default=None, min_length=1, max_length=64)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=64)
-    pedagogical_mode: Literal["auto", "explain", "solve", "hint", "check"] | None = Field(
-        default=None,
-        description="Modo pedagógico del profesor: auto, explain, solve, hint, check",
+    pedagogical_mode: Literal["auto", "explain", "solve", "hint", "check", "generate"] | None = (
+        Field(
+            default=None,
+            description=(
+                "Modo pedagógico del profesor: auto, explain, solve, hint, check, generate"
+            ),
+        )
     )
     strict_mode: bool | None = Field(
         default=None,

@@ -120,6 +120,15 @@ _PEDAGOGICAL_MODE_INSTRUCTIONS: dict[str, str] = {
         "- Explicá por qué es incorrecto y cómo subsanarlo sin dar necesariamente toda la "
         "solución de golpe."
     ),
+    "generate": (
+        "MODO GENERAR EJERCICIOS:\n"
+        "- Usá el CONTEXTO de la KB exclusivamente como marco temático, definiciones, reglas "
+        "y estándares.\n"
+        "- Creá ejercicios completamente inéditos: PROHIBIDO copiar, calcar o parafrasear "
+        "enunciados, cifras o casos concretos que ya aparezcan en el CONTEXTO.\n"
+        "- Presentá cada ejercicio con su enunciado visible y su solución oculta dentro de "
+        "<details><summary>Ver solución</summary>...</details>."
+    ),
     "auto": (
         "MODO AUTOMÁTICO:\n"
         "- Infiere la intención pedagógica del usuario a partir de su consulta:\n"
@@ -470,4 +479,94 @@ def build_pdf_document_messages(
     if has_context:
         parts.append(f"CONTEXTO:\n{context}")
     parts.append(f"PEDIDO DE DOCUMENTO:\n{question}")
+    return [SystemMessage(content=system_text), HumanMessage(content="\n\n".join(parts))]
+
+
+EXERCISE_GENERATION_SYSTEM_PROMPT = """Sos un profesor universitario que diseña ejercicios \
+prácticos completamente NUEVOS e INÉDITOS basados en los temas, reglas y estándares de la \
+documentación técnica provista en el CONTEXTO.
+
+Reglas estrictas:
+- Usá el CONTEXTO ÚNICAMENTE para conocer los temas, definiciones, fórmulas, estándares y nivel \
+de dificultad permitidos.
+- PROHIBIDO copiar, repetir o simplemente parafrasear enunciados, números, expresiones booleanas \
+o ejemplos concretos que ya aparezcan en el CONTEXTO o en EJERCICIOS YA GENERADOS.
+- Incorporá las SEMILLAS DE VARIACIÓN indicadas para asegurar valores, casos y enfoques distintos \
+en cada ejercicio.
+- Cada ejercicio debe ser autocontenido, claro, resoluble con las reglas del CONTEXTO y sin \
+incluir todavía la solución en el enunciado.
+- Devolvé ÚNICAMENTE un objeto JSON válido (sin texto adicional ni explicaciones fuera del JSON) \
+con la siguiente estructura exacta:
+{
+  "exercises": [
+    {
+      "title": "Título breve del ejercicio",
+      "topic": "Tema principal de la KB",
+      "statement": "Enunciado completo y claro en Markdown/LaTeX ($...$ / $$...$$)"
+    }
+  ]
+}
+- Respondé en el mismo idioma del pedido del usuario (español por defecto)."""
+
+
+def build_exercise_generation_messages(
+    question: str,
+    context: str,
+    count: int,
+    seeds: list[str],
+    previous_statements: list[str] | None = None,
+    rejected_statement: str | None = None,
+) -> list[BaseMessage]:
+    """Construye los mensajes para generar enunciados inéditos en formato JSON estructurado."""
+    seeds_text = "\n".join(f"- Ejercicio {i + 1}: {s}" for i, s in enumerate(seeds))
+    parts = [
+        f"CONTEXTO DE LA KB (solo marco teórico/reglas, NO copiar ejemplos):\n{context}",
+        f"PEDIDO DEL USUARIO:\n{question}",
+        f"CANTIDAD EXACTA DE EJERCICIOS A GENERAR: {count}",
+        f"SEMILLAS DE VARIACIÓN (usar valores/enfoques distintos a la KB):\n{seeds_text}",
+    ]
+    if previous_statements:
+        prev_block = "\n".join(f"- {s[:280]}" for s in previous_statements[-10:])
+        parts.append(f"EJERCICIOS YA GENERADOS EN ESTA SESIÓN (NO repetir):\n{prev_block}")
+    if rejected_statement:
+        parts.append(
+            "INTENTO RECHAZADO POR SER DEMASIADO SIMILAR A LA KB (creá uno totalmente distinto):\n"
+            f"{rejected_statement}"
+        )
+    return [
+        SystemMessage(content=EXERCISE_GENERATION_SYSTEM_PROMPT),
+        HumanMessage(content="\n\n".join(parts)),
+    ]
+
+
+def build_exercise_solve_messages(
+    statement: str,
+    context: str,
+    tool_output: str | None = None,
+    concise_mode: bool = False,
+) -> list[BaseMessage]:
+    """Construye los mensajes para resolver y verificar un ejercicio recién generado."""
+    concise_rule = (
+        "\n- MODO CONCISO: resolución breve y directa (fórmula, pasos esenciales y resultado final)."
+        if concise_mode
+        else "\n- Desarrollá la resolución paso a paso con claridad pedagógica."
+    )
+    tool_rule = (
+        "\n- Se incluye el resultado verificado por herramientas deterministas: respetá esos valores "
+        "exactos en el resultado final."
+        if tool_output
+        else ""
+    )
+    system_text = f"""Sos el Profesor, un tutor técnico experto. Resolvé el ejercicio propuesto \
+aplicando las reglas, fórmulas y estándares del CONTEXTO.
+Reglas:
+- Citá las fuentes del CONTEXTO con [1], [2], etc. cuando apliques reglas o definiciones.
+- Para fórmulas matemáticas usá Markdown/LaTeX: $$...$$ en bloque y $...$ inline.
+- No repitas el enunciado completo; andá directo a la resolución y destacá el resultado final.\
+{concise_rule}{tool_rule}
+- Respondé en el mismo idioma del enunciado."""
+
+    parts = [f"CONTEXTO:\n{context}", f"ENUNCIADO A RESOLVER:\n{statement}"]
+    if tool_output:
+        parts.append(f"VERIFICACIÓN DETERMINISTA (herramientas):\n{tool_output}")
     return [SystemMessage(content=system_text), HumanMessage(content="\n\n".join(parts))]
