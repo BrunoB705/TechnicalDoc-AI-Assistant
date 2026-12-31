@@ -1,10 +1,14 @@
+from collections import OrderedDict
 from collections.abc import Callable
 from functools import lru_cache
+from threading import Lock
 
 from langchain_core.embeddings import Embeddings
 from langchain_huggingface import HuggingFaceEmbeddings
 
 from app.config import Settings
+
+_QUERY_CACHE_MAXSIZE = 256
 
 
 class PrefixedEmbeddings(Embeddings):
@@ -23,22 +27,52 @@ class PrefixedEmbeddings(Embeddings):
 
 
 class LazyEmbeddings(Embeddings):
-    """Carga el modelo de embeddings en memoria solo cuando se necesita generar vectores."""
+    """Carga el modelo de embeddings en memoria de forma segura y cachea consultas recientes."""
 
-    def __init__(self, factory: Callable[[], Embeddings]):
+    def __init__(
+        self,
+        factory: Callable[[], Embeddings],
+        query_cache_maxsize: int = _QUERY_CACHE_MAXSIZE,
+    ):
         self._factory = factory
         self._inner: Embeddings | None = None
+        self._load_lock = Lock()
+        self._cache_lock = Lock()
+        self._query_cache_maxsize = max(0, query_cache_maxsize)
+        self._query_cache: OrderedDict[str, tuple[float, ...]] = OrderedDict()
 
     def _get_inner(self) -> Embeddings:
         if self._inner is None:
-            self._inner = self._factory()
+            with self._load_lock:
+                if self._inner is None:
+                    self._inner = self._factory()
         return self._inner
+
+    def warmup(self) -> None:
+        """Pre-carga el modelo y ejecuta una inferencia mínima para eliminar latencia en frío."""
+        inner = self._get_inner()
+        inner.embed_query("warmup")
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return self._get_inner().embed_documents(texts)
 
     def embed_query(self, text: str) -> list[float]:
-        return self._get_inner().embed_query(text)
+        if self._query_cache_maxsize > 0:
+            with self._cache_lock:
+                cached = self._query_cache.get(text)
+                if cached is not None:
+                    self._query_cache.move_to_end(text)
+                    return list(cached)
+
+        vec = self._get_inner().embed_query(text)
+
+        if self._query_cache_maxsize > 0:
+            with self._cache_lock:
+                self._query_cache[text] = tuple(vec)
+                self._query_cache.move_to_end(text)
+                while len(self._query_cache) > self._query_cache_maxsize:
+                    self._query_cache.popitem(last=False)
+        return vec
 
 
 @lru_cache(maxsize=8)

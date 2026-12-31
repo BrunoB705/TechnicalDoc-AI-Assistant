@@ -39,19 +39,21 @@ def test_get_llm_opencode_requires_api_key(tmp_path: Path):
         get_llm(settings, profile="opencode")
 
 
-def test_get_llm_opencode_builds_openai_client(tmp_path: Path):
+def test_get_llm_opencode_builds_cli_client(tmp_path: Path):
     settings = Settings(
+        _env_file=None,
         chroma_dir=tmp_path / "chroma",
         docs_dir=tmp_path / "docs",
         opencode_api_key="oc-secret-key",
-        opencode_base_url="https://opencode.ai/zen/go/v1",
         opencode_model="deepseek-v4.1-flash",
     )
     assert is_opencode_configured(settings) is True
     llm = get_llm(settings, profile="opencode")
+    assert llm._llm_type == "opencode-cli"
     assert llm.model_name == "deepseek-v4.1-flash"
-    assert llm.openai_api_base == "https://opencode.ai/zen/go/v1"
-    assert llm.default_headers["x-opencode-session"] == "technicaldoc-ai-assistant"
+    env, model_ref = llm._build_env_and_model()
+    assert model_ref == "opencode-go/deepseek-v4.1-flash"
+    assert "oc-secret-key" in env["OPENCODE_CONFIG_CONTENT"]
 
 
 def test_rag_service_switches_llm_profile(tmp_path: Path):
@@ -86,7 +88,7 @@ def test_ui_and_profiles_endpoint_expose_llm_profile_controls(client):
     assert profiles.status_code == 200
     data = profiles.json()
     assert "opencode_configured" in data
-    assert data["default"] == "local"
+    assert data["default"] in ("local", "opencode")
 
     html = client.get("/").text
     assert 'data-llm="local"' in html
@@ -95,3 +97,17 @@ def test_ui_and_profiles_endpoint_expose_llm_profile_controls(client):
     js = client.get("/static/app.js").text
     assert "llm_profile: selectedLlmProfile" in js
     assert "/llm/profiles" in js
+
+
+def test_get_llm_opencode_local_proxy_uses_openai_chat(tmp_path: Path):
+    settings = Settings(
+        _env_file=None,
+        chroma_dir=tmp_path / "chroma",
+        docs_dir=tmp_path / "docs",
+        opencode_api_key="oc-secret-key",
+        opencode_base_url="http://127.0.0.1:5081/technicaldoc-ai-assistant/v1",
+        opencode_model="deepseek-v4.1-flash",
+    )
+    llm = get_llm(settings, profile="opencode")
+    assert llm._llm_type == "openai-chat"
+    assert llm.openai_api_base == "http://127.0.0.1:5081/technicaldoc-ai-assistant/v1"

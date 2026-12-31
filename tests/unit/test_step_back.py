@@ -103,7 +103,7 @@ def test_answer_invokes_step_back_when_enabled():
     )
     vs.similarity_search_with_relevance_scores.return_value = [(doc, 0.90)]
 
-    settings = Settings(enable_step_back=True, min_relevance=0.80)
+    settings = Settings(enable_step_back=True, step_back_mode="always", min_relevance=0.80)
     rag = RAGService(vs, fake_llm, settings)
 
     res = rag.answer("Calculame el número 137 en punto flotante")
@@ -128,10 +128,108 @@ async def test_stream_answer_invokes_step_back_when_enabled():
     )
     vs.similarity_search_with_relevance_scores.return_value = [(doc, 0.90)]
 
-    settings = Settings(enable_step_back=True, min_relevance=0.80)
+    settings = Settings(enable_step_back=True, step_back_mode="always", min_relevance=0.80)
     rag = RAGService(vs, fake_llm, settings)
 
     events = [ev async for ev in rag.stream_answer("Calculame 137")]
     end_event = next(e for e in events if e["event"] == "end")
     assert end_event["data"]["grounded"] is True
     assert "10001001" in end_event["data"]["answer"]
+
+
+def test_answer_fallback_skips_step_back_when_initial_hits_found():
+    fake_llm = FakeListChatModel(
+        responses=["El exponente tiene 8 bits [1]."]  # solo 1 llamada al LLM
+    )
+    vs = MagicMock(spec=Chroma)
+    vs._collection.count.return_value = 1
+    doc = Document(
+        page_content="IEEE 754 precisión simple usa 8 bits de exponente.",
+        metadata={"chunk_id": "chunk_1", "source": "norma.md", "knowledge_base_id": "general"},
+    )
+    vs.similarity_search_with_relevance_scores.return_value = [(doc, 0.92)]
+
+    settings = Settings(enable_step_back=True, step_back_mode="fallback", min_relevance=0.80)
+    rag = RAGService(vs, fake_llm, settings)
+
+    res = rag.answer("¿Cuántos bits tiene el exponente?")
+    assert res.grounded is True
+    assert "8 bits" in (res.answer or "")
+    # No se ejecutó segunda búsqueda vectorial
+    assert vs.similarity_search_with_relevance_scores.call_count == 1
+
+
+def test_answer_fallback_triggers_step_back_when_initial_search_misses():
+    fake_llm = FakeListChatModel(
+        responses=[
+            "Norma IEEE 754 formato precisión simple",
+            "Aplicando IEEE 754 [1], el resultado es 10001001.",
+        ]
+    )
+    vs = MagicMock(spec=Chroma)
+    vs._collection.count.return_value = 1
+    doc = Document(
+        page_content="IEEE 754 precisión simple: signo 1 bit, exponente 8 bits, mantisa 23 bits.",
+        metadata={"chunk_id": "chunk_1", "source": "norma.md", "knowledge_base_id": "general"},
+    )
+
+    def mock_search(query: str, k: int, filter: dict):
+        if "137" in query:
+            return [(doc, 0.65)]
+        return [(doc, 0.94)]
+
+    vs.similarity_search_with_relevance_scores.side_effect = mock_search
+    settings = Settings(enable_step_back=True, step_back_mode="fallback", min_relevance=0.80)
+    rag = RAGService(vs, fake_llm, settings)
+
+    res = rag.answer("Calculame el número 137 en precisión simple")
+    assert res.grounded is True
+    assert "10001001" in (res.answer or "")
+    # Exactamente 2 búsquedas (1 inicial + 1 step-back, sin repetir la inicial)
+    assert vs.similarity_search_with_relevance_scores.call_count == 2
+
+
+@pytest.mark.anyio
+async def test_stream_answer_fallback_skips_and_triggers_step_back():
+    doc = Document(
+        page_content="IEEE 754 precisión simple: signo 1 bit, exponente 8 bits, mantisa 23 bits.",
+        metadata={"chunk_id": "chunk_1", "source": "norma.md", "knowledge_base_id": "general"},
+    )
+
+    # Caso 1: hay hits iniciales -> salta step-back
+    vs_hit = MagicMock(spec=Chroma)
+    vs_hit._collection.count.return_value = 1
+    vs_hit.similarity_search_with_relevance_scores.return_value = [(doc, 0.91)]
+    llm_hit = FakeListChatModel(responses=["Usa 8 bits de exponente [1]."])
+    rag_hit = RAGService(
+        vs_hit,
+        llm_hit,
+        Settings(enable_step_back=True, step_back_mode="fallback", min_relevance=0.80),
+    )
+    events_hit = [ev async for ev in rag_hit.stream_answer("¿Bits del exponente?")]
+    end_hit = next(e for e in events_hit if e["event"] == "end")
+    assert end_hit["data"]["grounded"] is True
+    assert vs_hit.similarity_search_with_relevance_scores.call_count == 1
+
+    # Caso 2: falla búsqueda inicial -> dispara step-back de respaldo
+    vs_miss = MagicMock(spec=Chroma)
+    vs_miss._collection.count.return_value = 1
+    vs_miss.similarity_search_with_relevance_scores.side_effect = lambda query, k, filter: (
+        [(doc, 0.60)] if "137" in query else [(doc, 0.95)]
+    )
+    llm_miss = FakeListChatModel(
+        responses=[
+            "Especificación IEEE 754 precisión simple",
+            "Con IEEE 754 [1], 137 se codifica así.",
+        ]
+    )
+    rag_miss = RAGService(
+        vs_miss,
+        llm_miss,
+        Settings(enable_step_back=True, step_back_mode="fallback", min_relevance=0.80),
+    )
+    events_miss = [ev async for ev in rag_miss.stream_answer("Calculame 137 en flotante")]
+    end_miss = next(e for e in events_miss if e["event"] == "end")
+    assert end_miss["data"]["grounded"] is True
+    assert "137" in end_miss["data"]["answer"]
+    assert vs_miss.similarity_search_with_relevance_scores.call_count == 2

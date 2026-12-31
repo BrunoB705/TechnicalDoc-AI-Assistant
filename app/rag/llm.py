@@ -5,6 +5,7 @@ from pydantic import SecretStr
 
 from app.config import Settings
 from app.exceptions import LLMUnavailableError
+from app.rag.opencode_cli import OpenCodeCLIChatModel
 
 
 def _build_openai_chat(
@@ -46,15 +47,18 @@ def get_llm(
             raise LLMUnavailableError(
                 "OpenCode Go no está configurado: definí OPENCODE_API_KEY en .env."
             )
-        return _build_openai_chat(
-            settings,
-            model=settings.opencode_model,
+        base_url = (settings.opencode_base_url or "").strip()
+        if "127.0.0.1" in base_url or "localhost" in base_url:
+            return _build_openai_chat(
+                settings,
+                model=settings.opencode_model,
+                api_key=settings.opencode_api_key,
+                base_url=base_url,
+            )
+        return OpenCodeCLIChatModel(
+            model_name=settings.opencode_model,
             api_key=settings.opencode_api_key,
-            base_url=settings.opencode_base_url,
-            default_headers={
-                "x-opencode-session": "technicaldoc-ai-assistant",
-                "User-Agent": "technicaldoc-ai-assistant/1.0",
-            },
+            timeout=settings.llm_timeout,
         )
 
     if settings.llm_provider == "openai":

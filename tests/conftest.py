@@ -1,6 +1,7 @@
 import os
 
 os.environ["ENABLE_STEP_BACK"] = "false"
+os.environ["WARMUP_EMBEDDINGS"] = "false"
 
 from pathlib import Path
 
