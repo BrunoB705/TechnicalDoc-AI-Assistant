@@ -17,7 +17,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/.venv/bin:$PATH" \
     CHROMA_DIR="/app/data/chroma" \
     DOCS_DIR="/app/data/docs" \
-    CATALOG_PATH="/app/data/catalog.sqlite3"
+    CATALOG_PATH="/app/data/catalog.sqlite3" \
+    CHAT_IMAGES_DIR="/app/data/chat_images" \
+    CHAT_FILES_DIR="/app/data/chat_files" \
+    PLAYWRIGHT_BROWSERS_PATH="/ms-playwright"
 
 WORKDIR /app
 
@@ -29,9 +32,12 @@ COPY --from=builder /app/.venv /app/.venv
 COPY app ./app
 COPY scripts ./scripts
 COPY eval ./eval
-COPY README.md pyproject.toml ./
+COPY mcp_servers.json README.md pyproject.toml ./
 
-RUN mkdir -p /app/data/chroma /app/data/docs /app/data/demo_docs && \
+RUN /app/.venv/bin/playwright install --with-deps chromium && \
+    chmod -R a+rX /ms-playwright
+
+RUN mkdir -p /app/data/chroma /app/data/docs /app/data/demo_docs /app/data/chat_images /app/data/chat_files && \
     chown -R appuser:appgroup /app
 
 VOLUME ["/app/data"]

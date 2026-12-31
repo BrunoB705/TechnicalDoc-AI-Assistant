@@ -1,7 +1,8 @@
 import math
+import re
 from typing import Any
 
-from app.rag.tools.base import BaseTool, ToolResult
+from app.rag.tools.base import BaseTool, ToolResult, clean_for_number_search
 
 FORMAT_PRESETS = {
     "binary16": {"exp_bits": 5, "bias": 15, "frac_bits": 10, "name": "Media Precisión (16 bits)"},
@@ -250,3 +251,30 @@ class IEEE754Tool(BaseTool):
                 "hex": f"0x{full_hex}",
             },
         )
+
+    def match_and_run(self, question: str) -> tuple[str, ToolResult] | None:
+        low = question.lower()
+        if not any(w in low for w in ("ieee", "flotante", "precisión", "precision")):
+            return None
+
+        fmt = "binary32"
+        if any(w in low for w in ("media", "16", "binary16", "half")):
+            fmt = "binary16"
+        elif any(w in low for w in ("doble", "64", "binary64", "double")):
+            fmt = "binary64"
+
+        val: float | str | None = None
+        if re.search(r"\bnan\b", low) or "not a number" in low:
+            val = "nan"
+        elif re.search(r"\binf\b", low) or any(w in low for w in ("infinito", "infinity")):
+            val = "-inf" if any(neg in low for neg in ("-inf", "negativo", "menos")) else "inf"
+        else:
+            cleaned_q = clean_for_number_search(question)
+            m_num = re.search(r"(-?\d+(?:\.\d+)?)", cleaned_q)
+            if m_num:
+                val = float(m_num.group(1))
+
+        if val is None:
+            return None
+        res = self.run(value=val, format_name=fmt)
+        return f"Cálculo IEEE 754 para {val} ({fmt}):", res

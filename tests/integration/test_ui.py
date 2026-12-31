@@ -1,14 +1,35 @@
+_UI_JS_MODULES = (
+    "/static/app.js",
+    "/static/js/state.js",
+    "/static/js/markdown.js",
+    "/static/js/attachments.js",
+    "/static/js/kb_docs.js",
+    "/static/js/conversations.js",
+    "/static/js/stream.js",
+)
+
+
+def _get_ui_js_bundle(client) -> str:
+    chunks: list[str] = []
+    for path in _UI_JS_MODULES:
+        resp = client.get(path)
+        assert resp.status_code == 200, f"Módulo UI no servido: {path}"
+        assert "javascript" in resp.headers["content-type"], f"Content-Type inválido en {path}"
+        chunks.append(resp.text)
+    return "\n".join(chunks)
+
+
 def test_index_serves_html(client):
     r = client.get("/")
     assert r.status_code == 200
     assert "text/html" in r.headers["content-type"]
     assert "TechnicalDoc AI Assistant" in r.text
+    assert 'type="module"' in r.text
 
 
 def test_static_assets_are_served(client):
-    js = client.get("/static/app.js")
-    assert js.status_code == 200
-    assert "/query/stream" in js.text
+    js = _get_ui_js_bundle(client)
+    assert "/query/stream" in js
     css = client.get("/static/style.css")
     assert css.status_code == 200 and "text/css" in css.headers["content-type"]
 
@@ -35,9 +56,7 @@ def test_ui_has_conversations_sidebar_and_docs_modal(client):
 
 
 def test_app_js_handles_conversations_api(client):
-    r = client.get("/static/app.js")
-    assert r.status_code == 200
-    js = r.text
+    js = _get_ui_js_bundle(client)
     assert "/conversations" in js
     assert "activeConversationId" in js
 
@@ -51,9 +70,7 @@ def test_ui_has_download_conversation_button(client):
 
 
 def test_app_js_downloads_full_conversation_with_user_and_bot_prefixes(client):
-    r = client.get("/static/app.js")
-    assert r.status_code == 200
-    js = r.text
+    js = _get_ui_js_bundle(client)
     assert "formatConversationForDownload" in js
     assert "USUARIO:" in js
     assert "BOT:" in js
@@ -61,31 +78,23 @@ def test_app_js_downloads_full_conversation_with_user_and_bot_prefixes(client):
 
 
 def test_app_js_guards_upload_and_mutations_during_retraining(client):
-    r = client.get("/static/app.js")
-    assert r.status_code == 200
-    js = r.text
+    js = _get_ui_js_bundle(client)
     assert "isRetraining" in js
-    assert "readOnlyMode || isRetraining" in js
+    assert "readOnlyMode || state.isRetraining" in js
 
 
 def test_app_js_resets_conversation_on_kb_change(client):
-    r = client.get("/static/app.js")
-    assert r.status_code == 200
-    js = r.text
-    assert "startNewChat()" in js
-    assert "previousKbId !== activeKbId" in js
+    js = _get_ui_js_bundle(client)
+    assert "onStartNewChat()" in js
+    assert "previousKbId !== state.activeKbId" in js
 
 
 def test_app_js_resets_conversation_on_kb_creation_and_deletion_and_guards_orphan_kb(client):
-    r = client.get("/static/app.js")
-    assert r.status_code == 200
-    js = r.text
+    js = _get_ui_js_bundle(client)
     assert "ya no existe" in js
 
 
 def test_app_js_normalizes_latex_math_delimiters(client):
-    r = client.get("/static/app.js")
-    assert r.status_code == 200
-    js = r.text
+    js = _get_ui_js_bundle(client)
     assert "normalizeMathDelimiters" in js
     assert "window.normalizeMathDelimiters" in js

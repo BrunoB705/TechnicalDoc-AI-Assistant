@@ -11,6 +11,8 @@ data/chroma/
 data/docs/*
 !data/docs/.gitkeep
 data/demo_docs/
+data/chat_files/
+data/chat_images/
 eval/reports/
 data/catalog.sqlite3*
 .postman/

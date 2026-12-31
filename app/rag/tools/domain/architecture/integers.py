@@ -1,6 +1,7 @@
+import re
 from typing import Any
 
-from app.rag.tools.base import BaseTool, ToolResult
+from app.rag.tools.base import BaseTool, ToolResult, clean_for_number_search
 
 
 class IntegerRepresentationTool(BaseTool):
@@ -161,3 +162,18 @@ class IntegerRepresentationTool(BaseTool):
                 "addition": add_result,
             },
         )
+
+    def match_and_run(self, question: str) -> tuple[str, ToolResult] | None:
+        low = question.lower()
+        if not any(w in low for w in ("complemento", "ca2", "ca1", "signo y magnitud")):
+            return None
+
+        cleaned_q = clean_for_number_search(question)
+        m_num = re.search(r"(-?\d+)", cleaned_q)
+        if not m_num:
+            return None
+        m_bits = re.search(r"(\d+)\s*bits?", low)
+        bits = int(m_bits.group(1)) if m_bits else 8
+        val = int(m_num.group(1))
+        res = self.run(value=val, bits=bits)
+        return f"Representación entera para {val} ({bits} bits):", res

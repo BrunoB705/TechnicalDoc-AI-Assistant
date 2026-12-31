@@ -208,3 +208,42 @@ def test_ieee754_invalid_value():
     res = tool.run("invalido", format_name="binary32")
     assert res.success is False
     assert "no válido" in res.error
+
+
+def test_registry_detect_and_run_ieee754_nan_and_inf():
+    reg = get_default_registry()
+
+    hint_nan, data_nan = reg.detect_and_run("Representa NaN en IEEE 754 de 32 bits")
+    assert hint_nan is not None
+    assert "ieee754" in data_nan
+    assert data_nan["ieee754"]["hex"] == "0x7FC00000"
+
+    hint_inf, data_inf = reg.detect_and_run("¿Cómo queda inf negativo en IEEE 754 binary32?")
+    assert hint_inf is not None
+    assert "ieee754" in data_inf
+    assert data_inf["ieee754"]["hex"] == "0xFF800000"
+
+
+def test_registry_detect_and_run_custom_domain_tool():
+    from app.rag.tools.base import BaseTool, ToolResult
+    from app.rag.tools.registry import ToolRegistry
+
+    class DummySubnetTool(BaseTool):
+        name = "subnet_dummy"
+        description = "Calcula hosts disponibles en una subred /N"
+        domain = "networking"
+
+        def run(self, prefix: int, **kwargs):
+            hosts = (1 << (32 - prefix)) - 2
+            return ToolResult(success=True, output=f"{hosts} hosts", data={"hosts": hosts})
+
+        def match_and_run(self, question: str):
+            if "/24" in question:
+                return "Subred /24:", self.run(prefix=24)
+            return None
+
+    reg = ToolRegistry()
+    reg.register(DummySubnetTool())
+    hint, data = reg.detect_and_run("Cuántos hosts hay en una red /24?")
+    assert hint is not None and "254 hosts" in hint
+    assert data == {"subnet_dummy": {"hosts": 254}}

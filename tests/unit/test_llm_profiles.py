@@ -92,9 +92,12 @@ def test_ui_and_profiles_endpoint_expose_llm_profile_controls(client):
     assert 'data-llm="local"' in html
     assert 'data-llm="opencode"' in html
 
-    js = client.get("/static/app.js").text
-    assert "llm_profile: selectedLlmProfile" in js
-    assert "/llm/profiles" in js
+    app_js = client.get("/static/app.js")
+    stream_js = client.get("/static/js/stream.js")
+    assert app_js.status_code == 200
+    assert stream_js.status_code == 200
+    assert "llm_profile: state.selectedLlmProfile" in stream_js.text
+    assert "/llm/profiles" in app_js.text
 
 
 def test_get_llm_opencode_local_proxy_uses_openai_chat(tmp_path: Path):

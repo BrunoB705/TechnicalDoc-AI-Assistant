@@ -38,6 +38,25 @@ class ToolRegistry:
             )
         return tool.run(**kwargs)
 
+    def detect_and_run(self, question: str) -> tuple[str | None, dict[str, Any]]:
+        """Ejecuta las herramientas registradas cuya heurística coincida con la pregunta."""
+        hints: list[str] = []
+        tool_data: dict[str, Any] = {}
+        for tool in self._tools.values():
+            matched = tool.match_and_run(question)
+            if matched is None:
+                continue
+            header, res = matched
+            if not res.success:
+                continue
+            if header.endswith("= " + res.output):
+                hints.append(header)
+            else:
+                hints.append(f"{header}\n{res.output}")
+            tool_data[tool.name] = res.data
+        combined = "\n---\n".join(hints) if hints else None
+        return combined, tool_data
+
 
 _DEFAULT_REGISTRY: ToolRegistry | None = None
 
@@ -47,9 +66,9 @@ def get_default_registry() -> ToolRegistry:
     global _DEFAULT_REGISTRY
     if _DEFAULT_REGISTRY is None:
         reg = ToolRegistry()
-        reg.register(SafeCalculatorTool())
-        reg.register(BaseConverterTool())
-        reg.register(IntegerRepresentationTool())
         reg.register(IEEE754Tool())
+        reg.register(IntegerRepresentationTool())
+        reg.register(BaseConverterTool())
+        reg.register(SafeCalculatorTool())
         _DEFAULT_REGISTRY = reg
     return _DEFAULT_REGISTRY

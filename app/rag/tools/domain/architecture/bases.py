@@ -1,6 +1,7 @@
+import re
 from typing import Any
 
-from app.rag.tools.base import BaseTool, ToolResult
+from app.rag.tools.base import BaseTool, ToolResult, clean_for_number_search
 
 
 class BaseConverterTool(BaseTool):
@@ -83,3 +84,29 @@ class BaseConverterTool(BaseTool):
                 "bits": len(raw_bin),
             },
         )
+
+    def match_and_run(self, question: str) -> tuple[str, ToolResult] | None:
+        low = question.lower()
+        triggers = (
+            "a binario",
+            "a hexadecimal",
+            "a octal",
+            "en binario",
+            "en hexadecimal",
+            "en octal",
+            "base 16",
+            "base 2",
+            "base 8",
+        )
+        if not any(w in low for w in triggers):
+            return None
+
+        cleaned_q = clean_for_number_search(question)
+        m_num = re.search(r"(-?\d+)", cleaned_q)
+        if not m_num:
+            return None
+        m_bits = re.search(r"(\d+)\s*bits?", low)
+        bits = int(m_bits.group(1)) if m_bits else None
+        val = int(m_num.group(1))
+        res = self.run(value=val, bits=bits)
+        return f"Conversión de base para {val}:", res

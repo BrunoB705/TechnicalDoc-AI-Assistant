@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -68,6 +69,11 @@ def create_app() -> FastAPI:
     app.include_router(documents.router)
     app.include_router(conversations.router)
     app.include_router(ui.router)
+    app.mount(
+        "/static/vendor",
+        StaticFiles(directory=Path(__file__).resolve().parent / "documents" / "assets"),
+        name="static-vendor",
+    )
     app.mount("/static", StaticFiles(directory=ui.STATIC_DIR), name="static")
 
     @app.exception_handler(LLMUnavailableError)

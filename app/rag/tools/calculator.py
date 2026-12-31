@@ -1,5 +1,6 @@
 import ast
 import operator
+import re
 from typing import Any
 
 from app.rag.tools.base import BaseTool, ToolResult
@@ -122,3 +123,14 @@ class SafeCalculatorTool(BaseTool):
                 output="",
                 error=f"Error al evaluar '{clean}': {exc}",
             )
+
+    def match_and_run(self, question: str) -> tuple[str, ToolResult] | None:
+        low = question.lower()
+        if not any(w in low for w in ("mod", "%", "módulo", "modulo", "resto")):
+            return None
+        m_mod = re.search(r"(\d+)\s*(?:mod|%|módulo|modulo)\s*(\d+)", low)
+        if not m_mod:
+            return None
+        expr = f"{m_mod.group(1)} % {m_mod.group(2)}"
+        res = self.run(expression=expr)
+        return f"Operación módulo calculada: {expr} = {res.output}", res
