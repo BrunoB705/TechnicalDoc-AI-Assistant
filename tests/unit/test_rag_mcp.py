@@ -166,9 +166,7 @@ def test_mcp_error_retries_once_and_degrades_gracefully(vectorstore, settings):
 def test_hint_mode_skips_mcp_and_strict_empty_kb_abstains(vectorstore, settings):
     s = settings.model_copy(update={"enable_step_back": False})
     kb_svc = KnowledgeBaseService(vectorstore, s)
-    mcp = FakeMCPManager(
-        results=[MCPToolResult(text="ok", images=[(PNG_BYTES, "image/png")])]
-    )
+    mcp = FakeMCPManager(results=[MCPToolResult(text="ok", images=[(PNG_BYTES, "image/png")])])
     llm = FakeListChatModel(responses=["Pensá en cómo funciona la tabla de verdad."])
     svc = RAGService(vectorstore, llm, s, kb_service=kb_svc, mcp_manager=mcp)
 
@@ -202,9 +200,7 @@ async def test_stream_answer_mcp_in_read_only_mode(vectorstore, settings, tmp_pa
             "La compuerta XOR da 1 cuando las entradas difieren.",
         ]
     )
-    mcp = FakeMCPManager(
-        results=[MCPToolResult(text="**XOR**", images=[(PNG_BYTES, "image/png")])]
-    )
+    mcp = FakeMCPManager(results=[MCPToolResult(text="**XOR**", images=[(PNG_BYTES, "image/png")])])
     svc = RAGService(vectorstore, llm, s, kb_service=kb_svc, mcp_manager=mcp)
 
     events = []

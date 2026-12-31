@@ -72,17 +72,13 @@ class OpenCodeCLIChatModel(BaseChatModel):
 
     def _build_env_and_model(self) -> tuple[dict[str, str], str]:
         env = os.environ.copy()
-        model_ref = (
-            self.model_name if "/" in self.model_name else f"opencode-go/{self.model_name}"
-        )
+        model_ref = self.model_name if "/" in self.model_name else f"opencode-go/{self.model_name}"
         if self.api_key:
             prov_key = model_ref.split("/", 1)[0]
             cfg = {
                 "agent": {"title": {"disable": True}},
                 "permission": {"*": "allow"},
-                "provider": {
-                    prov_key: {"options": {"apiKey": self.api_key.get_secret_value()}}
-                },
+                "provider": {prov_key: {"options": {"apiKey": self.api_key.get_secret_value()}}},
             }
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg, ensure_ascii=False)
         return env, model_ref

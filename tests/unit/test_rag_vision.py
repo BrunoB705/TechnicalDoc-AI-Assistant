@@ -87,8 +87,10 @@ def _has_image_url(messages: list[BaseMessage]) -> bool:
 
 def test_image_blocked_on_local_profile(vectorstore, settings):
     llm = FakeVisionLLM(responses=["ok"])
-    s_local = settings.model_copy(default_llm_profile="local") if False else settings.model_copy(
-        update={"default_llm_profile": "local"}
+    s_local = (
+        settings.model_copy(default_llm_profile="local")
+        if False
+        else settings.model_copy(update={"default_llm_profile": "local"})
     )
     svc = RAGService(vectorstore, llm, s_local)
     with pytest.raises(VisionNotSupportedError):
@@ -259,9 +261,7 @@ async def test_image_stream_answer_visual_direct_and_read_only_mode(
     )
     svc = RAGService(vectorstore, llm, s, kb_service=kb_svc, conversation_service=conv_svc)
     events = []
-    async for ev in svc.stream_answer(
-        "¿Qué falla?", llm_profile="opencode", image=_sample_image()
-    ):
+    async for ev in svc.stream_answer("¿Qué falla?", llm_profile="opencode", image=_sample_image()):
         events.append(ev)
 
     end_ev = [e for e in events if e["event"] == "end"][-1]

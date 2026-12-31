@@ -56,8 +56,8 @@ from app.rag.prompts import (
     NO_EVIDENCE,
     PROMPT,
     STEP_BACK_PROMPT,
-    build_mcp_direct_messages,
     build_llm_fallback_messages,
+    build_mcp_direct_messages,
     build_mcp_router_messages,
     build_multimodal_rag_messages,
     build_pdf_document_messages,
@@ -1310,9 +1310,7 @@ class RAGService:
                 except Exception:
                     data_uri = ""
             if data_uri:
-                embedded.append(
-                    {"data_uri": data_uri, "description": att.get("description", "")}
-                )
+                embedded.append({"data_uri": data_uri, "description": att.get("description", "")})
         return embedded
 
     def _generate_pdf_markdown(
@@ -1884,9 +1882,7 @@ class RAGService:
             pdf_bytes = self.pdf_generator.compile_markdown_to_pdf_sync(
                 clean_md, title, embedded_images=embedded
             )
-            confirmation, pdf_att = self._finalize_pdf_attachment(
-                pdf_bytes, title, conversation_id
-            )
+            confirmation, pdf_att = self._finalize_pdf_attachment(pdf_bytes, title, conversation_id)
             result = QueryResult(
                 confirmation,
                 True,
@@ -2850,9 +2846,7 @@ class RAGService:
                 )
                 yield {"event": "error", "data": {"error": err_code, "detail": str(exc)}}
                 return
-            confirmation, pdf_att = self._finalize_pdf_attachment(
-                pdf_bytes, title, conversation_id
-            )
+            confirmation, pdf_att = self._finalize_pdf_attachment(pdf_bytes, title, conversation_id)
             pdf_res = QueryResult(
                 confirmation,
                 True,
@@ -3008,7 +3002,7 @@ class RAGService:
         image: ValidatedImage | None = None,
         concise_mode: bool = False,
     ) -> QueryResult:
-        """Genera la respuesta alternativa (opción 2/2) combinando conocimiento del LLM y contexto parcial."""
+        """Genera la respuesta alternativa (opción 2/2) con LLM y contexto parcial."""
         if image is not None:
             self.validate_vision_profile(llm_profile)
 

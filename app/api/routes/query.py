@@ -127,7 +127,9 @@ def query(req: QueryRequest, service: RAGService = Depends(get_rag_service)) -> 
         503: {"model": ErrorResponse},
     },
 )
-def query_fallback(req: QueryRequest, service: RAGService = Depends(get_rag_service)) -> QueryResponse:
+def query_fallback(
+    req: QueryRequest, service: RAGService = Depends(get_rag_service)
+) -> QueryResponse:
     start = time.perf_counter()
     validated_image = _decode_request_image(req, service)
     result = service.answer_llm_fallback(

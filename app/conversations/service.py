@@ -90,9 +90,7 @@ class ConversationService:
                     "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
                 )
             if "alternative_answer" not in columns:
-                conn.execute(
-                    "ALTER TABLE messages ADD COLUMN alternative_answer TEXT DEFAULT NULL"
-                )
+                conn.execute("ALTER TABLE messages ADD COLUMN alternative_answer TEXT DEFAULT NULL")
             conn.commit()
 
     def _check_writable(self) -> None:
@@ -213,9 +211,7 @@ class ConversationService:
             messages=messages,
         )
 
-    def set_latest_alternative_answer(
-        self, conversation_id: str, alternative_answer: str
-    ) -> None:
+    def set_latest_alternative_answer(self, conversation_id: str, alternative_answer: str) -> None:
         """Guarda la respuesta alternativa del LLM en el último mensaje del asistente."""
         self._check_writable()
         clean = (alternative_answer or "").strip()

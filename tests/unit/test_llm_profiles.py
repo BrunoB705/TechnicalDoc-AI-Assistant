@@ -31,9 +31,7 @@ class _FakeVS:
 
 
 def test_get_llm_opencode_requires_api_key(tmp_path: Path):
-    settings = Settings(
-        _env_file=None, chroma_dir=tmp_path / "chroma", docs_dir=tmp_path / "docs"
-    )
+    settings = Settings(_env_file=None, chroma_dir=tmp_path / "chroma", docs_dir=tmp_path / "docs")
     assert is_opencode_configured(settings) is False
     with pytest.raises(LLMUnavailableError):
         get_llm(settings, profile="opencode")

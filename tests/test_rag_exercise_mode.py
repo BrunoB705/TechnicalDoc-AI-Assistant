@@ -81,7 +81,10 @@ def _make_service(
 
 def test_generate_mode_returns_collapsible_solution_in_chat(tmp_path: Path):
     doc = Document(
-        page_content="IEEE 754 simple precisión usa 1 bit de signo, 8 de exponente (sesgo 127) y 23 de mantisa.",
+        page_content=(
+            "IEEE 754 simple precisión usa 1 bit de signo, 8 de exponente (sesgo 127) "
+            "y 23 de mantisa."
+        ),
         metadata={"source": "ieee754.pdf", "page": 3, "knowledge_base_id": "general"},
     )
     gen_json = json.dumps(
@@ -190,7 +193,9 @@ def test_auto_mode_never_triggers_exercise_generator(tmp_path: Path):
 
 def test_generate_mode_stream_emits_answer_and_done(tmp_path: Path):
     doc = Document(
-        page_content="IEEE 754 simple precisión usa 1 bit de signo, 8 de exponente y 23 de mantisa.",
+        page_content=(
+            "IEEE 754 simple precisión usa 1 bit de signo, 8 de exponente y 23 de mantisa."
+        ),
         metadata={"source": "ieee754.pdf", "page": 3, "knowledge_base_id": "general"},
     )
     gen_json = json.dumps(

@@ -218,5 +218,3 @@ def test_generate_exercises_pipeline_uses_tool_solver_output():
     assert len(tool_calls) == 1
     assert "11100011" in llm.calls[-1][-1].content
     assert "11100011_2" in exercises[0].solution
-
-

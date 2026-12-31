@@ -547,13 +547,14 @@ def build_exercise_solve_messages(
 ) -> list[BaseMessage]:
     """Construye los mensajes para resolver y verificar un ejercicio recién generado."""
     concise_rule = (
-        "\n- MODO CONCISO: resolución breve y directa (fórmula, pasos esenciales y resultado final)."
+        "\n- MODO CONCISO: resolución breve y directa "
+        "(fórmula, pasos esenciales y resultado final)."
         if concise_mode
         else "\n- Desarrollá la resolución paso a paso con claridad pedagógica."
     )
     tool_rule = (
-        "\n- Se incluye el resultado verificado por herramientas deterministas: respetá esos valores "
-        "exactos en el resultado final."
+        "\n- Se incluye el resultado verificado por herramientas deterministas: "
+        "respetá esos valores exactos en el resultado final."
         if tool_output
         else ""
     )
@@ -580,7 +581,7 @@ def build_llm_fallback_messages(
     concise_mode: bool = False,
     image_data_uri: str | None = None,
 ) -> list[BaseMessage]:
-    """Construye los mensajes para la respuesta alternativa (conocimiento general + contexto parcial)."""
+    """Construye los mensajes para la respuesta alternativa (LLM + contexto parcial)."""
     selected_mode_rule = _PEDAGOGICAL_MODE_INSTRUCTIONS.get(
         mode.lower(), _PEDAGOGICAL_MODE_INSTRUCTIONS["auto"]
     )
@@ -604,9 +605,8 @@ Reglas:
 
     parts: list[str] = []
     if history:
-        parts.append(
-            f"HISTORIAL DE CONVERSACIÓN:\n{format_history(history, max_messages=6, max_chars_per_message=800)}"
-        )
+        hist = format_history(history, max_messages=6, max_chars_per_message=800)
+        parts.append(f"HISTORIAL DE CONVERSACIÓN:\n{hist}")
     if partial_context and partial_context.strip():
         parts.append(f"CONTEXTO PARCIAL DE LA KB:\n{partial_context}")
     parts.append(f"PREGUNTA: {question}")

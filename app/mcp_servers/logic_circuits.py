@@ -266,16 +266,12 @@ def _make_gate_element(gate: dict[str, Any]) -> elm.Element:
     if gtype in {"MUX2", "MUX4"}:
         n_data = 2 if gtype == "MUX2" else 4
         n_sel = 1 if gtype == "MUX2" else 2
-        pins = [
-            elm.IcPin(name=f"I{i}", side="left", pin=f"I{i}") for i in range(n_data)
-        ] + [
-            elm.IcPin(name=f"S{i}", side="bottom", pin=f"S{i}") for i in range(n_sel)
-        ] + [
-            elm.IcPin(name="Y", side="right", pin="Y")
-        ]
-        return elm.Ic(pins=pins, w=2.4, h=max(2.6, 0.8 * n_data)).label(
-            f"{gtype}\n({gid})", "top"
+        pins = (
+            [elm.IcPin(name=f"I{i}", side="left", pin=f"I{i}") for i in range(n_data)]
+            + [elm.IcPin(name=f"S{i}", side="bottom", pin=f"S{i}") for i in range(n_sel)]
+            + [elm.IcPin(name="Y", side="right", pin="Y")]
         )
+        return elm.Ic(pins=pins, w=2.4, h=max(2.6, 0.8 * n_data)).label(f"{gtype}\n({gid})", "top")
     if gtype == "FFD":
         pins = [
             elm.IcPin(name="D", side="left", pin="D"),
@@ -310,7 +306,17 @@ def evaluate_and_draw_netlist(
         if gid in gate_map or gid in input_set:
             raise ValueError(f"Identificador duplicado en netlist: '{gid}'.")
         if gtype not in {
-            "AND", "OR", "NOT", "NAND", "NOR", "XOR", "XNOR", "BUF", "MUX2", "MUX4", "FFD"
+            "AND",
+            "OR",
+            "NOT",
+            "NAND",
+            "NOR",
+            "XOR",
+            "XNOR",
+            "BUF",
+            "MUX2",
+            "MUX4",
+            "FFD",
         }:
             raise ValueError(f"Compuerta no soportada: '{gtype}'.")
         g_inputs = list(g.get("inputs", []))

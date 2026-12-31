@@ -186,7 +186,7 @@ def format_exercises_chat(exercises: list[GeneratedExercise]) -> str:
         block = (
             f"{heading}\n\n"
             f"{ex.statement.strip()}\n\n"
-            f"<details class=\"exercise-solution\">\n"
+            f'<details class="exercise-solution">\n'
             f"<summary>Ver solución</summary>\n\n"
             f"{solution_text}\n\n"
             f"</details>"
@@ -220,10 +220,7 @@ def _msg_to_text(msg: Any) -> str:
     if isinstance(content, str):
         return content.strip()
     if isinstance(content, list):
-        parts = [
-            p.get("text", "") if isinstance(p, dict) else str(p)
-            for p in content
-        ]
+        parts = [p.get("text", "") if isinstance(p, dict) else str(p) for p in content]
         return "".join(parts).strip()
     return str(content).strip()
 
@@ -389,9 +386,7 @@ async def agenerate_exercises_pipeline(
                 previous_statements=seen,
                 rejected_statement=current.statement,
             )
-            regen_items = parse_generated_exercises(
-                _msg_to_text(await llm.ainvoke(regen_msgs))
-            )
+            regen_items = parse_generated_exercises(_msg_to_text(await llm.ainvoke(regen_msgs)))
             if regen_items:
                 current = regen_items[0]
             else:

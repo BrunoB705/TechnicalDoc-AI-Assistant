@@ -13,9 +13,7 @@ from app.exceptions import PDFGenerationError
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
 # Captura bloques de código fenced, código inline y LaTeX para no alterar índices ahí dentro.
-_PROTECTED_SEGMENT_RE = re.compile(
-    r"(```[\s\S]*?```|`[^`\n]+`|\$\$[\s\S]*?\$\$|\$[^$\n]+\$)"
-)
+_PROTECTED_SEGMENT_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`|\$\$[\s\S]*?\$\$|\$[^$\n]+\$)")
 _CITATION_MARKER_RE = re.compile(r"\s*\[\d+(?:\s*,\s*\d+)*\]")
 _HEADING_1_RE = re.compile(r"^\s*#\s+(.+?)\s*$", re.MULTILINE)
 
@@ -81,9 +79,7 @@ def build_pdf_html(
         if figures:
             images_html = (
                 '<section class="diagrams-section">'
-                "<h2>Diagramas</h2>"
-                + "".join(figures)
-                + "</section>"
+                "<h2>Diagramas</h2>" + "".join(figures) + "</section>"
             )
 
     md_json = (
